@@ -299,6 +299,7 @@ struct ceph_osd_request {
 	ktime_t r_start_latency;              /* ktime_t */
 	ktime_t r_end_latency;                /* ktime_t */
 	int r_attempts;
+	bool r_qa_moved;		/* test only */
 	u32 r_map_dne_bound;
 	bool r_multi_data;                    /* reply data for several ops */
 	struct ceph_ec_split *r_ec_split;     /* EC split read in flight */
@@ -447,6 +448,8 @@ struct ceph_osd_client {
 	atomic64_t             ec_direct_eagain;
 	atomic64_t             ec_split_reads;
 	atomic64_t             ec_split_fallbacks;
+	atomic64_t             qa_dropped;
+	atomic64_t             qa_mig_resent_writes;
 	atomic_t               num_requests;
 	atomic_t               num_homeless;
 	int                    abort_err;

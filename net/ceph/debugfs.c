@@ -383,6 +383,9 @@ static int osdc_show(struct seq_file *s, void *pp)
 		   atomic64_read(&osdc->ec_direct_eagain),
 		   atomic64_read(&osdc->ec_split_reads),
 		   atomic64_read(&osdc->ec_split_fallbacks));
+	seq_printf(s, "QA dropped %lld mig_resent_writes %lld\n",
+		   atomic64_read(&osdc->qa_dropped),
+		   atomic64_read(&osdc->qa_mig_resent_writes));
 	seq_printf(s, "REQUESTS %d homeless %d\n",
 		   atomic_read(&osdc->num_requests),
 		   atomic_read(&osdc->num_homeless));
