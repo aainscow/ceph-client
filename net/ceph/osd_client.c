@@ -33,6 +33,19 @@ static struct kmem_cache	*ceph_osd_request_cache;
 static const struct ceph_connection_operations osd_con_ops;
 
 /*
+ * Test only: 1: a reply to a request that writes data is thrown away as
+ * if it had been lost on the way (a redirect is not), until a migration
+ * redirect has moved the request.  2: the reply to the first send of a
+ * write or a delete is thrown away, and later ones are let through.
+ */
+static int qa_drop_write_replies;
+module_param(qa_drop_write_replies, int, 0644);
+
+/* Test only: throw incoming osdmaps away. */
+static bool qa_hold_maps;
+module_param(qa_hold_maps, bool, 0644);
+
+/*
  * Implement client access to distributed object storage cluster.
  *
  * All data objects are stored within a cluster/cloud of OSDs, or
@@ -5652,6 +5665,12 @@ static void handle_migration_redirect(struct ceph_osd_client *osdc,
 		/* not ahead of an earlier write that asks the source */
 		if (req->r_tid != tid && !req->r_linger)
 			follow_earlier_write(osdc, &req->r_t);
+		if (req->r_flags & CEPH_OSD_FLAG_WRITE) {
+			req->r_qa_moved = true;
+			atomic64_inc(&osdc->qa_mig_resent_writes);
+			pr_info("qa: a migration redirect moves tid %llu\n",
+				req->r_tid);
+		}
 		__submit_request(req, true);
 	}
 
@@ -5780,6 +5799,38 @@ static void handle_reply(struct ceph_osd *osd, struct ceph_msg *msg)
 		}
 		up_write(&osdc->lock);
 		return;
+	}
+
+	/* 3: the replies to the first send of a delete or a 4 KiB read */
+	if (qa_drop_write_replies == 3) {
+		if (req->r_attempts == 1 &&
+		    ceph_oloc_empty(&m.redirect.oloc) &&
+		    (req->r_ops[0].op == CEPH_OSD_OP_DELETE ||
+		     (req->r_ops[0].op == CEPH_OSD_OP_READ &&
+		      req->r_ops[0].extent.length == 4096))) {
+			pr_info("qa: dropped the reply to tid %llu op %s from osd%d (result %d)\n",
+				req->r_tid, ceph_osd_op_name(req->r_ops[0].op),
+				osd->o_osd, m.result);
+			atomic64_inc(&osdc->qa_dropped);
+			goto out_unlock_session;
+		}
+	} else if (qa_drop_write_replies &&
+	    (qa_drop_write_replies == 2 ? req->r_attempts == 1 :
+					   !req->r_qa_moved) &&
+	    (req->r_flags & CEPH_OSD_FLAG_WRITE) &&
+	    ceph_oloc_empty(&m.redirect.oloc)) {
+		for (i = 0; i < req->r_num_ops; i++) {
+			if (req->r_ops[i].op == CEPH_OSD_OP_WRITE ||
+			    req->r_ops[i].op == CEPH_OSD_OP_WRITEFULL ||
+			    (qa_drop_write_replies == 2 &&
+			     req->r_ops[i].op == CEPH_OSD_OP_DELETE)) {
+				pr_info("qa: dropped the reply to tid %llu attempt %d from osd%d (result %d)\n",
+					req->r_tid, req->r_attempts - 1,
+					osd->o_osd, m.result);
+				atomic64_inc(&osdc->qa_dropped);
+				goto out_unlock_session;
+			}
+		}
 	}
 
 	if (!ceph_oloc_empty(&m.redirect.oloc)) {
@@ -6189,6 +6240,11 @@ void ceph_osdc_handle_map(struct ceph_osd_client *osdc, struct ceph_msg *msg)
 	bool pauserd, pausewr;
 	int err = 0;
 
+	if (qa_hold_maps && osdc->osdmap->epoch) {
+		pr_info_ratelimited("qa: threw an osdmap message away\n");
+		return;
+	}
+
 	dout("%s have %u\n", __func__, osdc->osdmap->epoch);
 	down_write(&osdc->lock);
 
@@ -6362,6 +6418,24 @@ static void kick_osd_requests(struct ceph_osd *osd)
 /*
  * If the osd connection drops, we need to resubmit all requests.
  */
+/* Test only: every OSD connection is lost, as in osd_fault(). */
+void ceph_osdc_qa_fault(struct ceph_osd_client *osdc)
+{
+	struct rb_node *n;
+
+	down_write(&osdc->lock);
+	for (n = rb_first(&osdc->osds); n; ) {
+		struct ceph_osd *osd = rb_entry(n, struct ceph_osd, o_node);
+
+		n = rb_next(n); /* close_osd() */
+		pr_info("qa: osd%d connection lost\n", osd->o_osd);
+		if (!reopen_osd(osd))
+			kick_osd_requests(osd);
+	}
+	maybe_request_map(osdc);
+	up_write(&osdc->lock);
+}
+
 static void osd_fault(struct ceph_connection *con)
 {
 	struct ceph_osd *osd = con->private;

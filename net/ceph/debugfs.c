@@ -362,11 +362,18 @@ static void dump_backoffs(struct seq_file *s, struct ceph_osd *osd)
 	mutex_unlock(&osd->lock);
 }
 
+/* test only: reading osdc once loses the connections */
+static bool qa_fault;
+module_param(qa_fault, bool, 0644);
+
 static int osdc_show(struct seq_file *s, void *pp)
 {
 	struct ceph_client *client = s->private;
 	struct ceph_osd_client *osdc = &client->osdc;
 	struct rb_node *n;
+
+	if (xchg(&qa_fault, false))
+		ceph_osdc_qa_fault(osdc);
 
 	down_read(&osdc->lock);
 	seq_printf(s, "EC_DIRECT_READS %lld eagain %lld split %lld fallback %lld\n",
@@ -374,6 +381,9 @@ static int osdc_show(struct seq_file *s, void *pp)
 		   atomic64_read(&osdc->ec_direct_eagain),
 		   atomic64_read(&osdc->ec_split_reads),
 		   atomic64_read(&osdc->ec_split_fallbacks));
+	seq_printf(s, "QA dropped %lld mig_resent_writes %lld\n",
+		   atomic64_read(&osdc->qa_dropped),
+		   atomic64_read(&osdc->qa_mig_resent_writes));
 	seq_printf(s, "REQUESTS %d homeless %d\n",
 		   atomic_read(&osdc->num_requests),
 		   atomic_read(&osdc->num_homeless));
