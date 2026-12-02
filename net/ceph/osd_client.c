@@ -3086,6 +3086,7 @@ struct ec_split_sub {
 struct ceph_ec_split {
 	struct ceph_osd_client *osdc;
 	struct ceph_osd_request *req;
+	struct work_struct finish_work;
 	atomic_t pending;
 	atomic_t state;
 	u32 chunk;
@@ -3096,6 +3097,8 @@ struct ceph_ec_split {
 	int num_subs;
 	struct ec_split_sub subs[] __counted_by(num_subs);
 };
+
+static void ec_split_finish_workfn(struct work_struct *work);
 
 /*
  * The bytes of [0, @end) in the chunks of data shard @raw.  @chunk * @k is
@@ -3584,6 +3587,7 @@ static struct ceph_ec_split *alloc_ec_split(struct ceph_osd_request *req,
 
 	sp->num_subs = num_subs;
 	sp->osdc = req->r_osdc;
+	INIT_WORK(&sp->finish_work, ec_split_finish_workfn);
 	sp->req = req;
 	sp->chunk = chunk;
 	sp->k = k;
@@ -3721,12 +3725,23 @@ static void ec_split_finish(struct ceph_ec_split *sp)
 	ec_split_release(sp);
 }
 
+static void ec_split_finish_workfn(struct work_struct *work)
+{
+	ec_split_finish(container_of(work, struct ceph_ec_split, finish_work));
+}
+
 static void ec_split_sub_cb(struct ceph_osd_request *sreq)
 {
 	struct ec_split_sub *sub = sreq->r_priv;
+	struct ceph_ec_split *sp = sub->split;
 
-	if (atomic_dec_and_test(&sub->split->pending))
-		ec_split_finish(sub->split);
+	/*
+	 * This is the messenger's worker for the sub-read's OSD, as a rule.
+	 * Putting the data together here would keep the replies behind this
+	 * one on the connection waiting.
+	 */
+	if (atomic_dec_and_test(&sp->pending))
+		queue_work(sp->osdc->ec_split_wq, &sp->finish_work);
 }
 
 static void ec_split_cancel(struct ceph_osd_request *req)
@@ -3747,7 +3762,8 @@ static void ec_split_cancel(struct ceph_osd_request *req)
 	 * Nothing of a cancelled request may stay in flight, so cancel the
 	 * sub-reads that are still linked to an OSD as well.  The others
 	 * have completed: their callbacks have dropped sp->pending or are
-	 * about to, and the last of them releases the split.
+	 * about to, and the last of them queues the work that releases
+	 * the split.
 	 */
 	for (i = 0; i < sp->num_subs; i++) {
 		struct ceph_osd_request *sreq = sp->subs[i].req;
@@ -3859,6 +3875,9 @@ static bool plan_ec_split_read(struct ceph_osd_request *req,
 
 	if (!(t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
 			  CEPH_OSD_FLAG_LOCALIZE_READS)))
+		return false;
+	/* a client that doesn't read from replicas has no queue to finish it */
+	if (!osdc->ec_split_wq)
 		return false;
 
 	init_ec_read_extent(req);
@@ -6849,13 +6868,19 @@ void ceph_osdc_flush_notifies(struct ceph_osd_client *osdc)
 EXPORT_SYMBOL(ceph_osdc_flush_notifies);
 
 /*
- * Wait for the request callbacks queued on completion_wq to finish - for
- * use before freeing what those callbacks touch
+ * Wait for the request callbacks queued on completion_wq and ec_split_wq
+ * to finish - for use before freeing what those callbacks touch.  A
+ * sub-read that completes on completion_wq queues its split read's finish,
+ * which can queue a completion in turn.
  */
 void ceph_osdc_flush_completions(struct ceph_osd_client *osdc)
 {
 	dout("%s osdc %p\n", __func__, osdc);
 	flush_workqueue(osdc->completion_wq);
+	if (osdc->ec_split_wq) {
+		flush_workqueue(osdc->ec_split_wq);
+		flush_workqueue(osdc->completion_wq);
+	}
 }
 EXPORT_SYMBOL(ceph_osdc_flush_completions);
 
@@ -6995,6 +7020,18 @@ int ceph_osdc_init(struct ceph_osd_client *osdc, struct ceph_client *client)
 	if (!osdc->completion_wq)
 		goto out_notify_wq;
 
+	/*
+	 * Only a client that reads from replicas splits reads.  A read can
+	 * be what memory reclaim waits for: a swap-in on rbd.
+	 */
+	if (osdc->client->options->read_from_replica) {
+		osdc->ec_split_wq = alloc_workqueue("ceph-ec-split",
+						    WQ_UNBOUND | WQ_MEM_RECLAIM,
+						    0);
+		if (!osdc->ec_split_wq)
+			goto out_completion_wq;
+	}
+
 	schedule_delayed_work(&osdc->timeout_work,
 			      osdc->client->options->osd_keepalive_timeout);
 	schedule_delayed_work(&osdc->osds_timeout_work,
@@ -7002,6 +7039,8 @@ int ceph_osdc_init(struct ceph_osd_client *osdc, struct ceph_client *client)
 
 	return 0;
 
+out_completion_wq:
+	destroy_workqueue(osdc->completion_wq);
 out_notify_wq:
 	destroy_workqueue(osdc->notify_wq);
 out_msgpool_reply:
@@ -7018,6 +7057,14 @@ out:
 
 void ceph_osdc_stop(struct ceph_osd_client *osdc)
 {
+	/*
+	 * A sub-read of a cancelled split read may still be on its way
+	 * through the queues, and each of them queues work on the other:
+	 * let that run out before either is destroyed.
+	 */
+	ceph_osdc_flush_completions(osdc);
+	if (osdc->ec_split_wq)
+		destroy_workqueue(osdc->ec_split_wq);
 	destroy_workqueue(osdc->completion_wq);
 	destroy_workqueue(osdc->notify_wq);
 	cancel_delayed_work_sync(&osdc->timeout_work);

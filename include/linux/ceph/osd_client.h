@@ -461,6 +461,7 @@ struct ceph_osd_client {
 
 	struct workqueue_struct	*notify_wq;
 	struct workqueue_struct	*completion_wq;
+	struct workqueue_struct	*ec_split_wq;
 };
 
 static inline bool ceph_osdmap_flag(struct ceph_osd_client *osdc, int flag)
