@@ -92,6 +92,7 @@ struct ceph_pg_pool_info {
 	u32 lowest_migrated_pg;
 
 	u8 num_zones;
+	u8 dbg_ev;	/* DNM: encoding version decoded */
 	struct ceph_peering_crush peering_crush;
 
 	bool was_full;  /* for handle_one_map() */
@@ -373,6 +374,12 @@ void ceph_pg_to_up_acting_osds(struct ceph_osdmap *osdmap,
 			       const struct ceph_pg *raw_pgid,
 			       struct ceph_osds *up,
 			       struct ceph_osds *acting);
+/* DNM: how the primary of a primary-first pg_temp was named */
+extern atomic_t ceph_dbg_pf_offshard, ceph_dbg_pf_named_pos,
+		ceph_dbg_pf_named_other;
+extern spinlock_t ceph_dbg_pf_lock;
+extern char ceph_dbg_pf_last[160];
+
 bool ceph_pg_to_primary_shard(struct ceph_osdmap *osdmap,
 			      struct ceph_pg_pool_info *pi,
 			      const struct ceph_pg *raw_pgid,
