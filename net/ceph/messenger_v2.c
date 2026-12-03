@@ -2088,7 +2088,8 @@ static int prepare_sparse_read_cont(struct ceph_connection *con)
 		bv.bv_offset = 0;
 	}
 	set_in_bvec(con, &bv);
-	con->v2.data_len_remain -= ret;
+	/* the first piece of the extent: the others follow above */
+	con->v2.data_len_remain -= bv.bv_len;
 	return ret;
 }
 
@@ -3915,7 +3916,9 @@ static void revoke_at_prepare_sparse_data(struct ceph_connection *con)
 	lockdep_assert_held(&con->mutex);
 	WARN_ON(con_secure(con));
 	WARN_ON(!data_len(con->in_msg));
-	WARN_ON(!iov_iter_is_bvec(&con->v2.in_iter));
+	/* a kvec while a sparse op's extents and lengths come */
+	WARN_ON(!iov_iter_is_bvec(&con->v2.in_iter) &&
+		!iov_iter_is_kvec(&con->v2.in_iter));
 	resid = iov_iter_count(&con->v2.in_iter);
 	dout("%s con %p resid %d\n", __func__, con, resid);
 
@@ -3964,6 +3967,14 @@ void ceph_con_v2_revoke_incoming(struct ceph_connection *con)
 	default:
 		WARN(1, "bad in_state %d", con->v2.in_state);
 		break;
+	}
+
+	/* the rest of an encrypted tail is skipped, not decrypted */
+	if (con->v2.in_enc_pages) {
+		ceph_release_page_vector(con->v2.in_enc_pages,
+					 con->v2.in_enc_page_cnt);
+		con->v2.in_enc_pages = NULL;
+		con->v2.in_enc_page_cnt = 0;
 	}
 }
 
