@@ -3,12 +3,14 @@
 #include <linux/ceph/ceph_debug.h>
 
 #include <linux/module.h>
+#include <linux/bsearch.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/uaccess.h>
 #ifdef CONFIG_BLOCK
 #include <linux/bio.h>
@@ -55,6 +57,10 @@ static void unlink_linger(struct ceph_osd *osd,
 			  struct ceph_osd_linger_request *lreq);
 static void clear_backoffs(struct ceph_osd *osd);
 static void kick_osd_requests(struct ceph_osd *osd);
+static bool below_migration_wm(struct ceph_osd_client *osdc,
+			       const struct ceph_osd_request_target *t,
+			       const struct ceph_pg *raw_pgid,
+			       const struct ceph_pg *pgid);
 
 #if 1
 static inline bool rwsem_is_wrlocked(struct rw_semaphore *sem)
@@ -396,6 +402,7 @@ static void osd_req_op_data_release(struct ceph_osd_request *osd_req,
 		ceph_osd_data_release(&op->xattr.osd_data);
 		break;
 	case CEPH_OSD_OP_STAT:
+	case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
 		ceph_osd_data_release(&op->raw_data_in);
 		break;
 	case CEPH_OSD_OP_NOTIFY_ACK:
@@ -452,9 +459,20 @@ static void target_copy(struct ceph_osd_request_target *dest,
 	dest->min_size = src->min_size;
 	dest->sort_bitwise = src->sort_bitwise;
 	dest->recovery_deletes = src->recovery_deletes;
+	dest->ec_optimizations = src->ec_optimizations;
+	dest->pg_migrating = src->pg_migrating;
+	dest->pool_pgs_migrating = src->pool_pgs_migrating;
+	dest->peering_crush = src->peering_crush; /* struct */
+	dest->num_zones = src->num_zones;
+	dest->stretch_zones = src->stretch_zones;
 
 	dest->flags = src->flags;
 	dest->used_replica = src->used_replica;
+	dest->ec_read_off = src->ec_read_off;
+	dest->ec_read_len = src->ec_read_len;
+	dest->ec_forced_shard = src->ec_forced_shard;
+	dest->ec_forced_osd = src->ec_forced_osd;
+	dest->ec_forced_pool = src->ec_forced_pool;
 	dest->paused = src->paused;
 
 	dest->epoch = src->epoch;
@@ -677,6 +695,7 @@ static void get_num_data_items(struct ceph_osd_request *req,
 		case CEPH_OSD_OP_READ:
 		case CEPH_OSD_OP_SPARSE_READ:
 		case CEPH_OSD_OP_LIST_WATCHERS:
+		case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
 			*num_reply_data_items += 1;
 			break;
 
@@ -970,6 +989,7 @@ static u32 osd_req_encode_op(struct ceph_osd_op *dst,
 {
 	switch (src->op) {
 	case CEPH_OSD_OP_STAT:
+	case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
 		break;
 	case CEPH_OSD_OP_READ:
 	case CEPH_OSD_OP_SPARSE_READ:
@@ -1527,6 +1547,17 @@ static bool pool_full(struct ceph_osd_client *osdc, s64 pool_id)
 }
 
 /*
+ * A write waits for the pool it was made for and for the pool it is sent
+ * to, which is another one for an object that has migrated.
+ */
+static bool target_pool_full(struct ceph_osd_client *osdc,
+			     const struct ceph_osd_request_target *t)
+{
+	return pool_full(osdc, t->base_oloc.pool) ||
+	       pool_full(osdc, t->target_oloc.pool);
+}
+
+/*
  * Returns whether a request should be blocked from being sent
  * based on the current osdmap and osd_client settings.
  */
@@ -1537,7 +1568,7 @@ static bool target_should_be_paused(struct ceph_osd_client *osdc,
 	bool pauserd = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSERD);
 	bool pausewr = ceph_osdmap_flag(osdc, CEPH_OSDMAP_PAUSEWR) ||
 		       ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
-		       __pool_full(pi);
+		       target_pool_full(osdc, t);
 
 	WARN_ON(pi->id != t->target_oloc.pool);
 	return ((t->flags & CEPH_OSD_FLAG_READ) && pauserd) ||
@@ -1584,11 +1615,282 @@ static int pick_closest_replica(struct ceph_osd_client *osdc,
 	return best_i;
 }
 
+/* pg_pool_t::allows_nonprimary_reads() */
+static bool allows_nonprimary_reads(const struct ceph_pg_pool_info *pi)
+{
+	return pi->tier_of < 0 && !pi->has_tiers && !pi->dedup_tier;
+}
+
+/*
+ * EC direct reads: a client that reads from replicas can read from the
+ * shards of an optimized EC pool that allows it, rather than from the
+ * primary.  A read within one chunk goes straight to the shard that holds
+ * the chunk, flagged CEPH_OSD_FLAG_EC_DIRECT_READ.  If that shard can't
+ * serve it, the OSD fails it with -EAGAIN and it is retried on the primary.
+ */
+static bool ec_direct_read_pool(const struct ceph_osd_request_target *t,
+				const struct ceph_pg_pool_info *pi)
+{
+	bool localize = (t->flags & CEPH_OSD_FLAG_LOCALIZE_READS) &&
+			pi->num_zones > 1;
+
+	if ((!(t->flags & CEPH_OSD_FLAG_BALANCE_READS) && !localize) ||
+	    (t->flags & CEPH_OSD_FLAG_WRITE))
+		return false;
+
+	return pi->type == CEPH_POOL_TYPE_EC &&
+	       (pi->flags & CEPH_POOL_FLAG_CLIENT_SPLIT_READS) &&
+	       !(pi->flags & (CEPH_POOL_FLAG_CRIMSON | CEPH_POOL_FLAG_EIO)) &&
+	       allows_nonprimary_reads(pi);
+}
+
+static u32 ec_data_shards(const struct ceph_pg_pool_info *pi)
+{
+	if (pi->ec_data_shard_count)
+		return pi->ec_data_shard_count;
+	return bitmap_weight(pi->nonprimary_shards, CEPH_POOL_MAX_SHARDS) /
+	       pi->num_zones + 1;
+}
+
+/* The shard that holds data shard @raw, or -1. */
+static int ec_raw_to_shard(const struct ceph_pg_pool_info *pi, u32 raw)
+{
+	if (!pi->shard_mapping_len)
+		return raw;
+	if (pi->shard_mapping_len > CEPH_PG_MAX_SIZE ||
+	    raw >= pi->shard_mapping_len)
+		return -1;
+	return pi->shard_mapping[raw];
+}
+
+/*
+ * The zone of a pool over zones that localized reads use: the one whose
+ * first OSD in @acting is nearest the client, zone 0 if the client has no
+ * crush_location.
+ */
+static int ec_local_zone(struct ceph_osd_client *osdc,
+			 const struct ceph_pg_pool_info *pi,
+			 const struct ceph_osds *acting)
+{
+	struct ceph_options *opt = osdc->client->options;
+	int zone_size = ceph_pool_zone_size(pi);
+	int best_zone = 0, best_locality = INT_MAX;
+	int zone, pos, locality;
+
+	if (pi->num_zones < 2 || RB_EMPTY_ROOT(&opt->crush_locs) ||
+	    acting->size < pi->size)
+		return 0;
+
+	for (zone = 0; zone < pi->num_zones; zone++) {
+		int end = (zone + 1) * zone_size;
+
+		for (pos = zone * zone_size; pos < end; pos++) {
+			if (acting->osds[pos] != CRUSH_ITEM_NONE)
+				break;
+		}
+		if (pos == end)
+			continue;
+
+		locality = ceph_get_crush_locality(osdc->osdmap,
+						   acting->osds[pos],
+						   &opt->crush_locs);
+		if (locality >= 0 && locality < best_locality) {
+			best_zone = zone;
+			best_locality = locality;
+		}
+	}
+	return best_zone;
+}
+
+/*
+ * The position in @acting to read data shard @shard from: its copy in
+ * @zone, or in a random zone that has an OSD for it if @zone is -1.  -1
+ * if there is none.
+ */
+static int ec_choose_read_shard(const struct ceph_pg_pool_info *pi,
+				const struct ceph_osds *acting, int zone,
+				int shard)
+{
+	int zone_size = ceph_pool_zone_size(pi);
+	int readable[CEPH_PG_MAX_SIZE];
+	int n = 0, z;
+
+	for (z = 0; z < pi->num_zones; z++) {
+		int pos = shard + z * zone_size;
+
+		if (zone >= 0 && z != zone)
+			continue;
+		if (pos < acting->size && acting->osds[pos] != CRUSH_ITEM_NONE)
+			readable[n++] = pos;
+	}
+	if (!n)
+		return -1;
+
+	return readable[n > 1 ? get_random_u32_below(n) : 0];
+}
+
+/* The zone to read from: the local one if localized, else -1 for any. */
+static int ec_read_zone(struct ceph_osd_client *osdc,
+			const struct ceph_osd_request_target *t,
+			const struct ceph_pg_pool_info *pi,
+			const struct ceph_osds *acting)
+{
+	if (t->flags & CEPH_OSD_FLAG_LOCALIZE_READS)
+		return ec_local_zone(osdc, pi, acting);
+	return -1;
+}
+
+/*
+ * The shard to send @t's read to if it lies within one chunk and the
+ * shard has an OSD, or -1.
+ */
+static int ec_direct_read_shard(struct ceph_osd_client *osdc,
+				const struct ceph_osd_request_target *t,
+				const struct ceph_pg_pool_info *pi,
+				const struct ceph_osds *acting)
+{
+	u64 first, last;
+	u32 k, chunk;
+	int shard;
+
+	if (!t->ec_read_len || !ec_direct_read_pool(t, pi))
+		return -1;
+
+	k = ec_data_shards(pi);
+	if (!pi->stripe_width || pi->stripe_width % k)
+		return -1;
+
+	chunk = pi->stripe_width / k;
+	first = div_u64(t->ec_read_off, chunk);
+	last = div_u64(t->ec_read_off + t->ec_read_len - 1, chunk);
+	if (first != last)
+		return -1;
+
+	shard = ec_raw_to_shard(pi, do_div(first, k));
+	if (shard < 0)
+		return -1;
+
+	return ec_choose_read_shard(pi, acting,
+				    ec_read_zone(osdc, t, pi, acting), shard);
+}
+
 enum calc_target_result {
 	CALC_TARGET_NO_ACTION = 0,
 	CALC_TARGET_NEED_RESEND,
 	CALC_TARGET_POOL_DNE,
 };
+
+static int cmp_u32(const void *a, const void *b)
+{
+	return cmp_int(*(const u32 *)a, *(const u32 *)b);
+}
+
+static bool is_pg_migrating(const struct ceph_pg_pool_info *pi, u32 seed)
+{
+	return bsearch(&seed, pi->migrating_pgs, pi->num_migrating_pgs,
+		       sizeof(seed), cmp_u32);
+}
+
+/* a PG of a migration source that has finished migrating */
+static bool has_pg_migrated(const struct ceph_pg_pool_info *pi, u32 seed)
+{
+	return pi->migration_target >= 0 && seed >= pi->lowest_migrated_pg &&
+	       !is_pg_migrating(pi, seed);
+}
+
+/*
+ * While its pool takes part in a pool migration, send @t to the pool
+ * that holds the object, as Objecter does.  The tip of a migration chain
+ * carries the pool's name, so go back to the chain's root first, then to
+ * the latest source, and on to the target once the object's PG has
+ * migrated or the object sorts below the PG's watermark.  Ops for a pool
+ * flagged EIO on the way are sent to it, for its OSDs to fail them.
+ *
+ * @force_resend: the pool has @t sent again in this epoch, as the monitors
+ * make it do each time a migration changes where requests go.  The source
+ * may have applied the request by then, with the reply still to come, and
+ * only the source knows: an object that was deleted, for one, took no
+ * record of its requests to the target.  So such a request goes to the
+ * source although its PG has migrated, to be answered from the log there
+ * or redirected.
+ */
+static int calc_migration_target(struct ceph_osd_client *osdc,
+				 struct ceph_osd_request_target *t,
+				 struct ceph_pg_pool_info **ppi,
+				 bool force_resend)
+{
+	struct ceph_osdmap *map = osdc->osdmap;
+	struct ceph_pg_pool_info *pi = *ppi;
+	struct ceph_pg_pool_info *tpi;
+	struct ceph_pg raw_pgid, pgid;
+	bool migrated;
+
+	if (pi->migration_root >= 0) {
+		pi = ceph_pg_pool_by_id(map, pi->migration_root);
+		if (!pi)
+			return -ENOENT;
+	}
+	if (pi->migration_target < 0)
+		goto out;
+
+	tpi = ceph_pg_pool_by_id(map, pi->migration_target);
+	if (!tpi)
+		return -ENOENT;
+
+	if (tpi->flags & CEPH_POOL_FLAG_EIO) {
+		migrated = true;	/* failing all ops */
+	} else if (tpi->migration_src < 0) {
+		migrated = !force_resend;	/* finished */
+	} else {
+		if (tpi->migration_src != pi->id) {
+			/* cascaded migration: start from the latest source */
+			pi = ceph_pg_pool_by_id(map, tpi->migration_src);
+			if (!pi)
+				return -ENOENT;
+			if (pi->flags & CEPH_POOL_FLAG_EIO)
+				goto out;
+		}
+
+		t->target_oloc.pool = pi->id;
+		__ceph_object_locator_to_pg(pi, &t->target_oid,
+					    &t->target_oloc, &raw_pgid);
+		pgid.pool = raw_pgid.pool;
+		pgid.seed = ceph_stable_mod(raw_pgid.seed, pi->pg_num,
+					    pi->pg_num_mask);
+		if (has_pg_migrated(pi, pgid.seed))
+			migrated = !force_resend;
+		else if (is_pg_migrating(pi, pgid.seed))
+			migrated = below_migration_wm(osdc, t, &raw_pgid,
+						      &pgid);
+		else
+			migrated = false;
+	}
+	if (migrated)
+		pi = tpi;
+
+out:
+	t->target_oloc.pool = pi->id;
+	*ppi = pi;
+	return 0;
+}
+
+/*
+ * Whether @pi's force resend epoch is this map's: the monitors set it on
+ * PG merges, among others.
+ */
+static bool pool_forces_resend(struct ceph_osd_client *osdc,
+			       struct ceph_osd_request_target *t,
+			       const struct ceph_pg_pool_info *pi)
+{
+	if (osdc->osdmap->epoch != pi->last_force_request_resend)
+		return false;
+
+	if (t->last_force_resend < pi->last_force_request_resend) {
+		t->last_force_resend = pi->last_force_request_resend;
+		return true;
+	}
+	return !t->last_force_resend;
+}
 
 static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 					   struct ceph_osd_request_target *t,
@@ -1607,6 +1909,8 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 	bool sort_bitwise = ceph_osdmap_flag(osdc, CEPH_OSDMAP_SORTBITWISE);
 	bool recovery_deletes = ceph_osdmap_flag(osdc,
 						 CEPH_OSDMAP_RECOVERY_DELETES);
+	bool stretch_zones = ceph_osdmap_flag(osdc, CEPH_OSDMAP_STRETCH_ZONES);
+	bool ec_optimizations, pg_migrating, pool_pgs_migrating;
 	enum calc_target_result ct_res;
 
 	t->epoch = osdc->osdmap->epoch;
@@ -1617,14 +1921,8 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		goto out;
 	}
 
-	if (osdc->osdmap->epoch == pi->last_force_request_resend) {
-		if (t->last_force_resend < pi->last_force_request_resend) {
-			t->last_force_resend = pi->last_force_request_resend;
-			force_resend = true;
-		} else if (t->last_force_resend == 0) {
-			force_resend = true;
-		}
-	}
+	if (pool_forces_resend(osdc, t, pi))
+		force_resend = true;
 
 	/* apply tiering */
 	ceph_oid_copy(&t->target_oid, &t->base_oid);
@@ -1643,12 +1941,36 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		}
 	}
 
+	/* a tier, a pool with tiers and a dedup pool need the primary */
+	if (!allows_nonprimary_reads(pi))
+		t->flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
+			      CEPH_OSD_FLAG_LOCALIZE_READS);
+
+	if (calc_migration_target(osdc, t, &pi, force_resend)) {
+		t->osd = CEPH_HOMELESS_OSD;
+		ct_res = CALC_TARGET_POOL_DNE;
+		goto out;
+	}
+	/* PG merges in the pool it is sent to, a tier or a migration's */
+	if (t->target_oloc.pool != t->base_oloc.pool &&
+	    pool_forces_resend(osdc, t, pi))
+		force_resend = true;
+
 	__ceph_object_locator_to_pg(pi, &t->target_oid, &t->target_oloc, &pgid);
 	last_pgid.pool = pgid.pool;
 	last_pgid.seed = ceph_stable_mod(pgid.seed, t->pg_num, t->pg_num_mask);
+	ec_optimizations = pi->flags & CEPH_POOL_FLAG_EC_OPTIMIZATIONS;
+	/* the object's PG in this map: last_pgid is PG 0 at first */
+	pg_migrating = is_pg_migrating(pi, ceph_stable_mod(pgid.seed,
+							   pi->pg_num,
+							   pi->pg_num_mask));
+	pool_pgs_migrating = pi->num_migrating_pgs;
 
 	ceph_pg_to_up_acting_osds(osdc->osdmap, pi, &pgid, &up, &acting);
-	if (any_change &&
+	/* OSDs drop direct and replica reads sent in an earlier interval */
+	if ((any_change || t->used_replica ||
+	     (t->flags & (CEPH_OSD_FLAG_EC_DIRECT_READ |
+			  CEPH_OSD_FLAG_FORCE_OSD))) &&
 	    ceph_is_new_interval(&t->acting,
 				 &acting,
 				 &t->up,
@@ -1663,6 +1985,18 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 				 sort_bitwise,
 				 t->recovery_deletes,
 				 recovery_deletes,
+				 t->ec_optimizations,
+				 ec_optimizations,
+				 t->pg_migrating,
+				 pg_migrating,
+				 t->pool_pgs_migrating,
+				 pool_pgs_migrating,
+				 &t->peering_crush,
+				 &pi->peering_crush,
+				 t->num_zones,
+				 pi->num_zones,
+				 t->stretch_zones,
+				 stretch_zones,
 				 &last_pgid))
 		force_resend = true;
 
@@ -1693,6 +2027,19 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 		t->pg_num_mask = pi->pg_num_mask;
 		t->sort_bitwise = sort_bitwise;
 		t->recovery_deletes = recovery_deletes;
+		t->ec_optimizations = ec_optimizations;
+		t->pg_migrating = pg_migrating;
+		t->pool_pgs_migrating = pool_pgs_migrating;
+		t->peering_crush = pi->peering_crush; /* struct */
+		t->num_zones = pi->num_zones;
+		t->stretch_zones = stretch_zones;
+
+		/* a direct read whose PG changed goes to the primary */
+		if ((t->flags & CEPH_OSD_FLAG_EC_DIRECT_READ) &&
+		    !(t->flags & CEPH_OSD_FLAG_FORCE_OSD))
+			t->flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
+				      CEPH_OSD_FLAG_LOCALIZE_READS |
+				      CEPH_OSD_FLAG_EC_DIRECT_READ);
 
 		if ((t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
 				 CEPH_OSD_FLAG_LOCALIZE_READS)) &&
@@ -1708,9 +2055,38 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 			}
 			t->osd = acting.osds[pos];
 			t->used_replica = pos > 0;
+		} else if (t->flags & CEPH_OSD_FLAG_FORCE_OSD) {
+			int shard = t->ec_forced_shard;
+
+			/*
+			 * That shard only, and only where the read was
+			 * planned for it, as in Objecter: homeless, to
+			 * be failed with -EAGAIN, if the object is in
+			 * another pool by now or the shard is on
+			 * another OSD.
+			 */
+			if (pi->id == t->ec_forced_pool &&
+			    shard < acting.size &&
+			    acting.osds[shard] == t->ec_forced_osd)
+				t->osd = acting.osds[shard];
+			else
+				t->osd = CEPH_HOMELESS_OSD;
+			t->spgid.shard = shard;
+			t->used_replica = true;
 		} else {
-			t->osd = acting.primary;
-			t->used_replica = false;
+			int shard = ec_direct_read_shard(osdc, t, pi, &acting);
+
+			if (shard >= 0) {
+				t->osd = acting.osds[shard];
+				t->spgid.shard = shard;
+				t->used_replica = true;
+				t->flags |= CEPH_OSD_FLAG_EC_DIRECT_READ;
+				dout("%s t %p EC direct read shard %d osd%d\n",
+				     __func__, t, shard, t->osd);
+			} else {
+				t->osd = acting.primary;
+				t->used_replica = false;
+			}
 		}
 	}
 
@@ -2025,6 +2401,57 @@ static void hoid_fill_from_target(struct ceph_hobject_id *hoid,
 	ceph_hoid_build_hash_cache(hoid);
 }
 
+/*
+ * The migration watermark of a PG of a migration source: objects that
+ * sort below it are in the target pool.
+ */
+struct migration_wm {
+	struct rb_node node;
+	struct ceph_pg pgid;
+	struct ceph_hobject_id *wm;
+};
+
+static struct migration_wm *alloc_migration_wm(void)
+{
+	struct migration_wm *mw;
+
+	mw = kzalloc_obj(*mw, GFP_NOIO);
+	if (!mw)
+		return NULL;
+
+	RB_CLEAR_NODE(&mw->node);
+	return mw;
+}
+
+static void free_migration_wm(struct migration_wm *mw)
+{
+	WARN_ON(!RB_EMPTY_NODE(&mw->node));
+
+	free_hoid(mw->wm);
+	kfree(mw);
+}
+
+DEFINE_RB_FUNCS2(migration_wm, struct migration_wm, pgid, ceph_pg_compare,
+		 RB_BYPTR, const struct ceph_pg *, node)
+
+static bool below_migration_wm(struct ceph_osd_client *osdc,
+			       const struct ceph_osd_request_target *t,
+			       const struct ceph_pg *raw_pgid,
+			       const struct ceph_pg *pgid)
+{
+	struct migration_wm *mw;
+	struct ceph_hobject_id hoid;
+
+	mw = lookup_migration_wm(&osdc->migration_wms, pgid);
+	if (!mw)
+		return false;
+
+	hoid_fill_from_target(&hoid, t);
+	hoid.hash = raw_pgid->seed;
+	ceph_hoid_build_hash_cache(&hoid);
+	return hoid_compare(&hoid, mw->wm) < 0;
+}
+
 static bool should_plug_request(struct ceph_osd_request *req)
 {
 	struct ceph_osd *osd = req->r_osd;
@@ -2087,6 +2514,7 @@ static void setup_request_data(struct ceph_osd_request *req)
 
 		/* reply */
 		case CEPH_OSD_OP_STAT:
+		case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
 			ceph_osdc_msg_data_add(reply_msg,
 					       &op->raw_data_in);
 			break;
@@ -2399,7 +2827,6 @@ static void __submit_request(struct ceph_osd_request *req, bool wrlocked)
 	bool need_send = false;
 	bool promoted = false;
 
-	WARN_ON(req->r_tid);
 	dout("%s req %p wrlocked %d\n", __func__, req, wrlocked);
 
 again:
@@ -2435,7 +2862,7 @@ again:
 		   !(req->r_flags & (CEPH_OSD_FLAG_FULL_TRY |
 				     CEPH_OSD_FLAG_FULL_FORCE)) &&
 		   (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
-		    pool_full(osdc, req->r_t.base_oloc.pool))) {
+		    target_pool_full(osdc, &req->r_t))) {
 		dout("req %p full/pool_full\n", req);
 		if (ceph_test_opt(osdc->client, ABORT_ON_FULL)) {
 			err = -ENOSPC;
@@ -2444,12 +2871,17 @@ again:
 				pr_warn_ratelimited("cluster is full (osdmap FULL)\n");
 			else
 				pr_warn_ratelimited("pool %lld is full or reached quota\n",
-						    req->r_t.base_oloc.pool);
+						    pool_full(osdc, req->r_t.base_oloc.pool) ?
+						    req->r_t.base_oloc.pool :
+						    req->r_t.target_oloc.pool);
 			req->r_t.paused = true;
 			maybe_request_map(osdc);
 		}
 	} else if (!osd_homeless(osd)) {
 		need_send = true;
+	} else if (req->r_flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN) {
+		dout("req %p fail_on_eagain homeless\n", req);
+		err = -EAGAIN;
 	} else {
 		maybe_request_map(osdc);
 	}
@@ -2458,9 +2890,11 @@ again:
 	/*
 	 * Assign the tid atomically with send_request() to protect
 	 * multiple writes to the same object from racing with each
-	 * other, resulting in out of order ops on the OSDs.
+	 * other, resulting in out of order ops on the OSDs.  A request
+	 * that a pool migration moves comes with its tid and keeps it.
 	 */
-	req->r_tid = atomic64_inc_return(&osdc->last_tid);
+	if (!req->r_tid)
+		req->r_tid = atomic64_inc_return(&osdc->last_tid);
 	link_request(osd, req);
 	if (need_send)
 		send_request(req);
@@ -2483,10 +2917,25 @@ promote:
 	goto again;
 }
 
+/* Note the extent of a request that is a single read of the head. */
+static void init_ec_read_extent(struct ceph_osd_request *req)
+{
+	struct ceph_osd_req_op *op = &req->r_ops[0];
+
+	req->r_t.ec_read_off = 0;
+	req->r_t.ec_read_len = 0;
+	if (req->r_num_ops == 1 && req->r_snapid == CEPH_NOSNAP &&
+	    (op->op == CEPH_OSD_OP_READ || op->op == CEPH_OSD_OP_SPARSE_READ)) {
+		req->r_t.ec_read_off = op->extent.offset;
+		req->r_t.ec_read_len = op->extent.length;
+	}
+}
+
 static void account_request(struct ceph_osd_request *req)
 {
 	WARN_ON(req->r_flags & (CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK));
 	WARN_ON(!(req->r_flags & (CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_WRITE)));
+	init_ec_read_extent(req);
 
 	req->r_flags |= CEPH_OSD_FLAG_ONDISK;
 	atomic_inc(&req->r_osdc->num_requests);
@@ -2494,12 +2943,21 @@ static void account_request(struct ceph_osd_request *req)
 	req->r_start_latency = ktime_get();
 }
 
-static void submit_request(struct ceph_osd_request *req, bool wrlocked)
+static bool submit_ec_split_read(struct ceph_osd_request *req,
+				 struct ceph_ec_split *sp, bool wrlocked);
+
+/* @sp: the EC split read that was prepared for @req, if any */
+static void submit_request(struct ceph_osd_request *req,
+			   struct ceph_ec_split *sp, bool wrlocked)
 {
+	WARN_ON(req->r_tid);
 	req->r_start_stamp = jiffies;
 
 	ceph_osdc_get_request(req);
 	account_request(req);
+	if (sp && submit_ec_split_read(req, sp, wrlocked))
+		return;
+
 	__submit_request(req, wrlocked);
 }
 
@@ -2586,10 +3044,963 @@ static void cancel_request(struct ceph_osd_request *req)
 	ceph_osdc_put_request(req);
 }
 
+/*
+ * EC split reads: a direct read of more than one chunk goes to each data
+ * shard that it touches, each sub-read with GET_INTERNAL_VERSIONS_V2, and
+ * the data is put together in the request's buffer if the shards agree on
+ * the versions, so that a write racing with the sub-reads is noticed.  On
+ * an error, -EAGAIN or a version mismatch the request goes to the primary
+ * as usual; it fails with -ENOENT if every shard said so.
+ *
+ * The request stays accounted but isn't linked to an OSD while its
+ * sub-reads run.  The last one to finish completes or resubmits it, unless
+ * ceph_osdc_cancel_request() took it over first: that cancels the
+ * sub-reads still in flight too.
+ */
+enum {
+	EC_SPLIT_RUNNING,
+	EC_SPLIT_FINISHING,
+	EC_SPLIT_CANCELLED,
+};
+
+struct ec_version {
+	u64 version;
+	u32 epoch;
+};
+
+struct ec_split_sub {
+	struct ceph_ec_split *split;
+	struct ceph_osd_request *req;
+	int shard;
+	u64 len;			/* bytes of the read in its chunks */
+	u64 used;			/* ... put together so far */
+	struct ec_version version;	/* its own shard's */
+};
+
+/*
+ * What a split read allocates: a read that is not split needs none of it,
+ * so under memory pressure it goes unsplit rather than wait for reclaim.
+ */
+#define EC_SPLIT_GFP	(GFP_NOIO | __GFP_NORETRY | __GFP_NOWARN)
+
+struct ceph_ec_split {
+	struct ceph_osd_client *osdc;
+	struct ceph_osd_request *req;
+	atomic_t pending;
+	atomic_t state;
+	u32 chunk;
+	u32 k;
+	int raw_sub[CEPH_PG_MAX_SIZE];	/* data shard -> subs[] */
+	int abort_err;			/* that libceph failed a sub-read with */
+	u32 abort_seq;			/* osdc->abort_seq when it was sent */
+	int num_subs;
+	struct ec_split_sub subs[] __counted_by(num_subs);
+};
+
+/*
+ * The bytes of [0, @end) in the chunks of data shard @raw.  @chunk * @k is
+ * the pool's stripe_width, so it and the offsets within a stripe fit in 32
+ * bits.
+ */
+static u64 ec_bytes_up_to(u64 end, u32 chunk, u32 k, u32 raw)
+{
+	u32 start = raw * chunk;
+	u32 rem;
+	u64 stripes = div_u64_rem(end, chunk * k, &rem);
+
+	return stripes * chunk + clamp(rem, start, start + chunk) - start;
+}
+
+/* The bytes of [@off, @off + @len) in the chunks of data shard @raw. */
+static u64 ec_shard_bytes(u64 off, u64 len, u32 chunk, u32 k, u32 raw)
+{
+	return ec_bytes_up_to(off + len, chunk, k, raw) -
+	       ec_bytes_up_to(off, chunk, k, raw);
+}
+
+static bool ec_split_data_ok(struct ceph_osd_data *osd_data, u64 len)
+{
+	/* the chunks are copied into it: it has to hold the whole read */
+	if (ceph_osd_data_length(osd_data) < len)
+		return false;
+
+	switch (osd_data->type) {
+	case CEPH_OSD_DATA_TYPE_PAGES:
+	case CEPH_OSD_DATA_TYPE_BVECS:
+#ifdef CONFIG_BLOCK
+	case CEPH_OSD_DATA_TYPE_BIO:
+#endif
+		return true;
+	case CEPH_OSD_DATA_TYPE_ITER:
+		/* copied to from a workqueue */
+		return !user_backed_iter(&osd_data->iter);
+	default:
+		return false;
+	}
+}
+
+static void ec_copy_from_pages(struct page **pages, void *dst, u64 off,
+			       u64 len)
+{
+	ceph_copy_from_page_vector(pages + (off >> PAGE_SHIFT), dst,
+				   offset_in_page(off), len);
+}
+
+/*
+ * Where the next bytes of an EC split read go in the read's own data.  The
+ * chunks of a read are copied in the order they have in it, so this only
+ * moves forward: looking for each chunk's place from the start of the data
+ * takes time in proportion to the square of the read's length.
+ */
+struct ec_split_cursor {
+	enum ceph_osd_data_type type;
+	union {
+		struct {
+			struct page **pages;
+			u64 pos;
+		};
+		struct ceph_bvec_iter bvec_it;
+#ifdef CONFIG_BLOCK
+		struct ceph_bio_iter bio_it;
+#endif
+		struct iov_iter iter;
+	};
+};
+
+static void ec_split_cursor_init(struct ec_split_cursor *cur,
+				 const struct ceph_osd_data *osd_data)
+{
+	cur->type = osd_data->type;
+	switch (cur->type) {
+	case CEPH_OSD_DATA_TYPE_PAGES:
+		cur->pages = osd_data->pages;
+		cur->pos = osd_data->alignment;
+		break;
+	case CEPH_OSD_DATA_TYPE_BVECS:
+		cur->bvec_it = osd_data->bvec_pos;
+		break;
+#ifdef CONFIG_BLOCK
+	case CEPH_OSD_DATA_TYPE_BIO:
+		cur->bio_it = osd_data->bio_pos;
+		break;
+#endif
+	case CEPH_OSD_DATA_TYPE_ITER:
+		cur->iter = osd_data->iter;
+		break;
+	default:
+		WARN_ON_ONCE(1);
+	}
+}
+
+/* Copy @len bytes at @src_off of @pages to @cur and move @cur past them. */
+static void ec_copy_to_cursor(struct ec_split_cursor *cur,
+			      struct page **pages, u64 src_off, u64 len)
+{
+	switch (cur->type) {
+	case CEPH_OSD_DATA_TYPE_PAGES:
+		while (len) {
+			struct page *page = cur->pages[cur->pos >> PAGE_SHIFT];
+			u32 poff = offset_in_page(cur->pos);
+			u32 n = min_t(u64, len, PAGE_SIZE - poff);
+			void *p = kmap_local_page(page);
+
+			ec_copy_from_pages(pages, p + poff, src_off, n);
+			kunmap_local(p);
+			flush_dcache_page(page);
+			cur->pos += n;
+			src_off += n;
+			len -= n;
+		}
+		break;
+	case CEPH_OSD_DATA_TYPE_BVECS:
+		ceph_bvec_iter_advance_step(&cur->bvec_it, len, ({
+			void *p = bvec_kmap_local(&bv);
+
+			ec_copy_from_pages(pages, p, src_off, bv.bv_len);
+			kunmap_local(p);
+			flush_dcache_page(bv.bv_page);
+			src_off += bv.bv_len;
+		}));
+		break;
+#ifdef CONFIG_BLOCK
+	case CEPH_OSD_DATA_TYPE_BIO:
+		ceph_bio_iter_advance_step(&cur->bio_it, len, ({
+			void *p = bvec_kmap_local(&bv);
+
+			ec_copy_from_pages(pages, p, src_off, bv.bv_len);
+			kunmap_local(p);
+			flush_dcache_page(bv.bv_page);
+			src_off += bv.bv_len;
+		}));
+		break;
+#endif
+	case CEPH_OSD_DATA_TYPE_ITER:
+		while (len) {
+			u32 poff = offset_in_page(src_off);
+			u32 n = min_t(u64, len, PAGE_SIZE - poff);
+
+			copy_page_to_iter(pages[src_off >> PAGE_SHIFT], poff, n,
+					  &cur->iter);
+			src_off += n;
+			len -= n;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+/* The version of @shard in @req's internal_versions_v2_response_t. */
+static int ec_shard_version(struct ceph_osd_request *req, int shard,
+			    struct ec_version *v)
+{
+	struct ceph_osd_req_op *op = &req->r_ops[1];
+	void *base, *p, *end;
+	u32 struct_len, n, i;
+	u8 struct_v;
+	int ret;
+
+	if (op->outdata_len > PAGE_SIZE)
+		return -EINVAL;
+
+	base = kmap_local_page(op->raw_data_in.pages[0]);
+	p = base;
+	end = p + op->outdata_len;
+	ret = ceph_start_decoding(&p, end, 1, "internal_versions_v2_response_t",
+				  &struct_v, &struct_len);
+	if (ret)
+		goto out;
+
+	ret = -ENOENT;
+	ceph_decode_32_safe(&p, end, n, e_inval);
+	for (i = 0; i < n; i++) {
+		ceph_decode_need(&p, end, 1 + 8 + 4, e_inval);
+		if ((s8)ceph_decode_8(&p) != shard) {
+			p += 8 + 4;
+			continue;
+		}
+
+		v->version = ceph_decode_64(&p);
+		v->epoch = ceph_decode_32(&p);
+		ret = 0;
+		break;
+	}
+out:
+	kunmap_local(base);
+	return ret;
+
+e_inval:
+	ret = -EINVAL;
+	goto out;
+}
+
+static int ec_version_cmp(const struct ec_version *lhs,
+			  const struct ec_version *rhs)
+{
+	if (lhs->epoch != rhs->epoch)
+		return cmp_int(lhs->epoch, rhs->epoch);
+	return cmp_int(lhs->version, rhs->version);
+}
+
+/*
+ * The sub-read whose shard has the newest version is the reference: every
+ * other shard must have the version that the reference has for it.
+ */
+static bool ec_split_versions_match(struct ceph_ec_split *sp)
+{
+	struct ec_split_sub *ref = NULL;
+	struct ec_version v;
+	int i;
+
+	for (i = 0; i < sp->num_subs; i++) {
+		struct ec_split_sub *sub = &sp->subs[i];
+
+		if (ec_shard_version(sub->req, sub->shard, &sub->version))
+			return false;
+		if (!ref || ec_version_cmp(&sub->version, &ref->version) > 0)
+			ref = sub;
+	}
+
+	for (i = 0; i < sp->num_subs; i++) {
+		struct ec_split_sub *sub = &sp->subs[i];
+
+		if (sub == ref)
+			continue;
+		if (ec_shard_version(ref->req, sub->shard, &v) ||
+		    ec_version_cmp(&sub->version, &v))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Put the shards' data together in the request's buffer, in chunk order.
+ * The first chunk a shard ran short on ends the read: the object ends
+ * there.  Returns the length read.
+ */
+static u64 ec_split_assemble(struct ceph_ec_split *sp)
+{
+	struct ceph_osd_req_op *op = &sp->req->r_ops[0];
+	u64 off = op->extent.offset, end = off + op->extent.length;
+	struct ec_split_cursor cur;
+	u64 c, len = 0;
+
+	ec_split_cursor_init(&cur, &op->extent.osd_data);
+	for (c = div_u64(off, sp->chunk); c * sp->chunk < end; c++) {
+		u64 s = max(off, c * sp->chunk);
+		u64 n = min(end, (c + 1) * sp->chunk) - s;
+		u64 r = c;
+		struct ec_split_sub *sub;
+		struct ceph_osd_req_op *sop;
+		u64 avail;
+
+		sub = &sp->subs[sp->raw_sub[do_div(r, sp->k)]];
+		sop = &sub->req->r_ops[0];
+		avail = sop->outdata_len - sub->used;
+		if (!avail)
+			break;
+
+		/* at s - off of the data, where the last chunk ended */
+		ec_copy_to_cursor(&cur, sop->extent.osd_data.pages, sub->used,
+				  min(n, avail));
+		sub->used += min(n, avail);
+		len = s - off + min(n, avail);
+		if (avail < n)
+			break;
+	}
+	return len;
+}
+
+/* Zero @len bytes at @cur and move @cur past them. */
+static void ec_zero_to_cursor(struct ec_split_cursor *cur, u64 len)
+{
+	switch (cur->type) {
+	case CEPH_OSD_DATA_TYPE_PAGES:
+		while (len) {
+			u32 poff = offset_in_page(cur->pos);
+			u32 n = min_t(u64, len, PAGE_SIZE - poff);
+
+			memzero_page(cur->pages[cur->pos >> PAGE_SHIFT], poff,
+				     n);
+			cur->pos += n;
+			len -= n;
+		}
+		break;
+	case CEPH_OSD_DATA_TYPE_BVECS:
+		ceph_bvec_iter_advance_step(&cur->bvec_it, len, ({
+			memzero_bvec(&bv);
+		}));
+		break;
+#ifdef CONFIG_BLOCK
+	case CEPH_OSD_DATA_TYPE_BIO:
+		ceph_bio_iter_advance_step(&cur->bio_it, len, ({
+			memzero_bvec(&bv);
+		}));
+		break;
+#endif
+	case CEPH_OSD_DATA_TYPE_ITER:
+		iov_iter_zero(len, &cur->iter);
+		break;
+	default:
+		break;
+	}
+}
+
+/* An extent of one of the sub-reads of an EC split sparse read. */
+struct ec_split_piece {
+	u64 off;
+	u64 len;
+	int sub;
+};
+
+/*
+ * The extents of an EC split sparse read: those of its shards in the order
+ * of their offsets, and the read's own map, in which extents that touch
+ * are one.
+ */
+struct ec_split_map {
+	struct ec_split_piece *pieces;
+	int num_pieces;
+	struct ceph_sparse_extent *ext;
+	int cnt;
+	u64 datalen;
+};
+
+static void ec_split_map_free(struct ec_split_map *map)
+{
+	kfree(map->pieces);
+	kfree(map->ext);
+	memset(map, 0, sizeof(*map));
+}
+
+/*
+ * Whether @ext can be data of sub-read @sub in a read that has got to @pos
+ * and ends at @end: not empty, and within one chunk of its own shard.
+ */
+static bool ec_split_extent_ok(const struct ceph_ec_split *sp, int sub,
+			       const struct ceph_sparse_extent *ext,
+			       u64 pos, u64 end)
+{
+	u64 c = ext->off;
+	u32 in_chunk;
+
+	if (!ext->len || ext->off < pos || ext->off >= end ||
+	    ext->len > end - ext->off)
+		return false;
+
+	in_chunk = do_div(c, sp->chunk);
+	if (ext->len > sp->chunk - in_chunk)
+		return false;
+
+	return sp->raw_sub[do_div(c, sp->k)] == sub;
+}
+
+/*
+ * Each shard has said where it has data in its chunks of the range, in the
+ * object's offsets: merge that into one map.  A shard has data in its own
+ * chunks only, so the extents don't overlap and those of one shard add up
+ * to no more than its sub-read's buffer holds, which is what
+ * ec_split_assemble_sparse() relies on.  Extents that say otherwise fail
+ * the split read.  So does a map that is not all of what the shard sent:
+ * one that was never filled in, which is all zeros, and one that the reply
+ * parser gave up on, which leaves the shard looking like a hole.
+ */
+static int ec_split_merge_extents(struct ceph_ec_split *sp,
+				  struct ec_split_map *map)
+{
+	struct ceph_osd_req_op *op = &sp->subs[0].req->r_ops[0];
+	u64 pos = op->extent.offset;
+	u64 end = pos + op->extent.length;
+	u64 bytes[CEPH_PG_MAX_SIZE] = {};
+	int idx[CEPH_PG_MAX_SIZE] = {};
+	int i, n, total = 0;
+
+	memset(map, 0, sizeof(*map));
+	for (i = 0; i < sp->num_subs; i++)
+		total += sp->subs[i].req->r_ops[0].extent.sparse_ext_cnt;
+
+	if (total) {
+		map->pieces = kmalloc_objs(*map->pieces, total, EC_SPLIT_GFP);
+		map->ext = kmalloc_objs(*map->ext, total, EC_SPLIT_GFP);
+		if (!map->pieces || !map->ext)
+			goto err;
+	}
+
+	for (n = 0; n < total; n++) {
+		struct ceph_sparse_extent *best = NULL;
+		int sub = 0;
+
+		for (i = 0; i < sp->num_subs; i++) {
+			struct ceph_osd_req_op *sop =
+			    &sp->subs[i].req->r_ops[0];
+			struct ceph_sparse_extent *e;
+
+			if (idx[i] == sop->extent.sparse_ext_cnt)
+				continue;
+			e = &sop->extent.sparse_ext[idx[i]];
+			if (!best || e->off < best->off) {
+				best = e;
+				sub = i;
+			}
+		}
+		if (!ec_split_extent_ok(sp, sub, best, pos, end))
+			goto err;
+
+		idx[sub]++;
+		bytes[sub] += best->len;
+		pos = best->off + best->len;
+		map->pieces[map->num_pieces].off = best->off;
+		map->pieces[map->num_pieces].len = best->len;
+		map->pieces[map->num_pieces++].sub = sub;
+		if (map->cnt && map->ext[map->cnt - 1].off +
+				map->ext[map->cnt - 1].len == best->off)
+			map->ext[map->cnt - 1].len += best->len;
+		else
+			map->ext[map->cnt++] = *best;
+		map->datalen += best->len;
+	}
+
+	/* the extents, then their data: that is all of a shard's answer */
+	for (i = 0; i < sp->num_subs; i++) {
+		struct ceph_osd_req_op *sop = &sp->subs[i].req->r_ops[0];
+
+		if (sop->outdata_len != 2 * sizeof(u32) + bytes[i] +
+		    sop->extent.sparse_ext_cnt * sizeof(*sop->extent.sparse_ext))
+			goto err;
+	}
+	return 0;
+
+err:
+	ec_split_map_free(map);
+	return -EIO;
+}
+
+/*
+ * Put the shards' data where it belongs in the request's buffer, with zeros
+ * between two extents, and give the request the map: what the messenger
+ * leaves of a sparse read that one OSD answered.  Returns the length of
+ * such an answer.
+ */
+static u64 ec_split_assemble_sparse(struct ceph_ec_split *sp,
+				    struct ec_split_map *map)
+{
+	struct ceph_osd_req_op *op = &sp->req->r_ops[0];
+	struct ec_split_cursor cur;
+	u64 pos = op->extent.offset;
+	int i;
+
+	ec_split_cursor_init(&cur, &op->extent.osd_data);
+	for (i = 0; i < map->num_pieces; i++) {
+		struct ec_split_piece *piece = &map->pieces[i];
+		struct ec_split_sub *sub = &sp->subs[piece->sub];
+
+		if (piece->off > pos)
+			ec_zero_to_cursor(&cur, piece->off - pos);
+		ec_copy_to_cursor(&cur,
+				  sub->req->r_ops[0].extent.osd_data.pages,
+				  sub->used, piece->len);
+		sub->used += piece->len;
+		pos = piece->off + piece->len;
+	}
+
+	kfree(op->extent.sparse_ext);
+	op->extent.sparse_ext = map->ext;
+	op->extent.sparse_ext_cnt = map->cnt;
+	map->ext = NULL;
+
+	return sizeof(u32) + map->cnt * sizeof(*op->extent.sparse_ext) +
+	       sizeof(u32) + map->datalen;
+}
+
+static struct ceph_ec_split *alloc_ec_split(struct ceph_osd_request *req,
+					    u32 chunk, u32 k, int num_subs)
+{
+	struct ceph_ec_split *sp;
+	int i;
+
+	sp = kzalloc_flex(*sp, subs, num_subs, EC_SPLIT_GFP);
+	if (!sp)
+		return NULL;
+
+	sp->num_subs = num_subs;
+	sp->osdc = req->r_osdc;
+	sp->req = req;
+	sp->chunk = chunk;
+	sp->k = k;
+	atomic_set(&sp->pending, num_subs);
+	for (i = 0; i < num_subs; i++)
+		sp->subs[i].split = sp;
+	return sp;
+}
+
+static void ec_split_release(struct ceph_ec_split *sp)
+{
+	int i;
+
+	for (i = 0; i < sp->num_subs; i++) {
+		if (sp->subs[i].req)
+			ceph_osdc_put_request(sp->subs[i].req);
+	}
+	kfree(sp);
+}
+
+static void ec_split_complete(struct ceph_osd_request *req, int result)
+{
+	struct ceph_osd_req_op *op = &req->r_ops[0];
+
+	if (result >= 0) {
+		op->rval = 0;
+		op->outdata_len = result;
+	} else {
+		op->rval = result;
+	}
+
+	req->r_result = result;
+	req->r_ec_split = NULL;
+	finish_request(req);
+}
+
+static void ec_split_finish(struct ceph_ec_split *sp)
+{
+	struct ceph_osd_client *osdc = sp->osdc;
+	struct ceph_osd_request *req = sp->req;
+	bool sparse = sp->subs[0].req->r_ops[0].op == CEPH_OSD_OP_SPARSE_READ;
+	struct ec_split_map map = {};
+	int i, ok = 0, enoent = 0, abort_err;
+	bool done, absent, resend, opnotsupp = false;
+
+	for (i = 0; i < sp->num_subs; i++) {
+		struct ceph_osd_request *sreq = sp->subs[i].req;
+
+		dout("%s req %p sub %d shard %d result %d rval %d/%d len %u\n",
+		     __func__, req, i, sp->subs[i].shard, sreq->r_result,
+		     sreq->r_ops[0].rval, sreq->r_ops[1].rval,
+		     sreq->r_ops[0].outdata_len);
+		if (sreq->r_ops[1].rval == -EOPNOTSUPP)
+			opnotsupp = true;
+		if (sreq->r_result >= 0 && !sreq->r_ops[0].rval &&
+		    !sreq->r_ops[1].rval)
+			ok++;
+		else if (sreq->r_result == -ENOENT)
+			enoent++;
+	}
+
+	/*
+	 * An OSD from before GET_INTERNAL_VERSIONS_V2.  Latch it for this
+	 * client instance and send later split reads to the primary.  The
+	 * latch is not cleared: after a cluster upgrade, a new instance (a
+	 * new mount, or an rbd map once every image that shared the client
+	 * is unmapped) probes again.
+	 */
+	if (opnotsupp && !READ_ONCE(osdc->ec_split_v2_unsupported)) {
+		WRITE_ONCE(osdc->ec_split_v2_unsupported, true);
+		pr_notice("OSDs don't support get-internal-versions-v2, EC split reads go to the primary for the lifetime of this client instance\n");
+	}
+
+	/*
+	 * A sub-read that libceph aborted or timed out, not one that an OSD
+	 * failed: the read would have been aborted or timed out as well, so
+	 * it fails with that error instead of going to the primary.
+	 */
+	abort_err = READ_ONCE(sp->abort_err);
+	done = !abort_err && ok == sp->num_subs &&
+	       ec_split_versions_match(sp);
+	/* extents that can't be merged send the read to the primary too */
+	if (done && sparse && ec_split_merge_extents(sp, &map))
+		done = false;
+	absent = !abort_err && enoent == sp->num_subs;
+	resend = !done && !absent && !abort_err;
+
+	/*
+	 * ceph_osdc_cancel_request() cancels the read either before this or
+	 * after it has been completed or resent to the primary.  Resending
+	 * takes osdc->lock for write, so that it can't be promoted to it.
+	 */
+	if (resend)
+		down_write(&osdc->lock);
+	else
+		down_read(&osdc->lock);
+
+	/* a cancelled read may have been freed already */
+	if (atomic_cmpxchg(&sp->state, EC_SPLIT_RUNNING,
+			   EC_SPLIT_FINISHING) != EC_SPLIT_RUNNING) {
+		req = NULL;
+	} else if (done) {
+		ec_split_complete(req, sparse ?
+				  ec_split_assemble_sparse(sp, &map) :
+				  ec_split_assemble(sp));
+	} else if (absent) {
+		ec_split_complete(req, -ENOENT);
+	} else if (abort_err) {
+		ec_split_complete(req, abort_err);
+	} else if (sp->abort_seq != osdc->abort_seq) {
+		/*
+		 * The client's requests were aborted while this one was out,
+		 * where the abort didn't find it: fail it as well, also if the
+		 * abort is over.
+		 */
+		ec_split_complete(req, osdc->last_abort_err);
+	} else {
+		dout("%s req %p to the primary\n", __func__, req);
+		req->r_ec_split = NULL;
+		req->r_flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
+				  CEPH_OSD_FLAG_LOCALIZE_READS);
+		req->r_t.pgid.pool = 0;
+		req->r_t.pgid.seed = 0;
+		__submit_request(req, true);
+		req = NULL;
+	}
+
+	if (resend)
+		up_write(&osdc->lock);
+	else
+		up_read(&osdc->lock);
+	if (req)
+		__complete_request(req);
+	ec_split_map_free(&map);
+	ec_split_release(sp);
+}
+
+static void ec_split_sub_cb(struct ceph_osd_request *sreq)
+{
+	struct ec_split_sub *sub = sreq->r_priv;
+
+	if (atomic_dec_and_test(&sub->split->pending))
+		ec_split_finish(sub->split);
+}
+
+static void ec_split_cancel(struct ceph_osd_request *req)
+{
+	struct ceph_ec_split *sp = req->r_ec_split;
+	int i, cancelled = 0;
+
+	verify_osdc_wrlocked(req->r_osdc);
+
+	if (atomic_cmpxchg(&sp->state, EC_SPLIT_RUNNING,
+			   EC_SPLIT_CANCELLED) != EC_SPLIT_RUNNING)
+		return;
+
+	req->r_ec_split = NULL;
+	cancel_request(req);
+
+	/*
+	 * Nothing of a cancelled request may stay in flight, so cancel the
+	 * sub-reads that are still linked to an OSD as well.  The others
+	 * have completed: their callbacks have dropped sp->pending or are
+	 * about to, and the last of them releases the split.
+	 */
+	for (i = 0; i < sp->num_subs; i++) {
+		struct ceph_osd_request *sreq = sp->subs[i].req;
+
+		if (sreq->r_osd) {
+			cancel_request(sreq);
+			cancelled++;
+		}
+	}
+	if (cancelled && atomic_sub_and_test(cancelled, &sp->pending))
+		ec_split_release(sp);
+}
+
+/*
+ * A sub-read of @req's range from a shard, with its versions.  The shard
+ * is chosen when the split read is submitted.
+ */
+static int init_ec_split_sub(struct ceph_osd_request *req,
+			     struct ec_split_sub *sub)
+{
+	struct ceph_osd_req_op *op = &req->r_ops[0];
+	struct ceph_osd_request *sreq;
+	struct page **pages;
+
+	sreq = ceph_osdc_alloc_request(req->r_osdc, NULL, 2, false,
+				       EC_SPLIT_GFP);
+	if (!sreq)
+		return -ENOMEM;
+
+	/*
+	 * Both ops first: ceph_osdc_alloc_request() doesn't clear them, and
+	 * ec_split_release() releases their data if anything below fails.
+	 */
+	osd_req_op_extent_init(sreq, 0, op->op, op->extent.offset,
+			       op->extent.length, op->extent.truncate_size,
+			       op->extent.truncate_seq);
+	osd_req_op_init(sreq, 1, CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2, 0);
+
+	sub->req = sreq;
+	ceph_oid_copy(&sreq->r_base_oid, &req->r_base_oid);
+	ceph_oloc_copy(&sreq->r_base_oloc, &req->r_base_oloc);
+	sreq->r_flags = CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EC_DIRECT_READ |
+			CEPH_OSD_FLAG_FAIL_ON_EAGAIN | CEPH_OSD_FLAG_FORCE_OSD;
+	sreq->r_multi_data = true;
+	sreq->r_callback = ec_split_sub_cb;
+	sreq->r_priv = sub;
+
+	pages = ceph_alloc_page_vector(calc_pages_for(0, sub->len),
+				       EC_SPLIT_GFP);
+	if (IS_ERR(pages))
+		return PTR_ERR(pages);
+
+	osd_req_op_extent_osd_data_pages(sreq, 0, pages, sub->len, 0, false,
+					 true);
+
+	if (op->op == CEPH_OSD_OP_SPARSE_READ) {
+		struct ceph_osd_req_op *sop = &sreq->r_ops[0];
+		int cnt;
+
+		/*
+		 * The shard says where it has data, in the object's
+		 * offsets, and sends just that data.  The buffer holds
+		 * the shard's part of the range and no more, so the data
+		 * is taken back to back as it comes.  Room for an extent
+		 * per chunk, so that the reply seldom has to make more.
+		 */
+		cnt = max_t(u64, div_u64(sub->len, sub->split->chunk) + 2,
+			    CEPH_SPARSE_EXT_ARRAY_INITIAL);
+		sop->extent.sparse_ext =
+			kzalloc_objs(*sop->extent.sparse_ext, cnt, EC_SPLIT_GFP);
+		if (!sop->extent.sparse_ext)
+			return -ENOMEM;
+		sop->extent.sparse_ext_cnt = cnt;
+		sop->extent.sparse_packed = true;
+	}
+
+	/* zeroed: a reply that brings no versions has none */
+	pages = ceph_alloc_page_vector(1, EC_SPLIT_GFP | __GFP_ZERO);
+	if (IS_ERR(pages))
+		return PTR_ERR(pages);
+
+	osd_req_op_raw_data_in_pages(sreq, 1, pages, PAGE_SIZE, 0, false,
+				     true);
+
+	return ceph_osdc_alloc_messages(sreq, EC_SPLIT_GFP);
+}
+
+/* What the EC split read of a request is made of. */
+struct ec_split_plan {
+	u32 chunk;
+	u32 k;
+	u32 count;			/* sub-reads */
+	u64 first;			/* the chunk that the read starts in */
+	int shards[CEPH_PG_MAX_SIZE];	/* data shard -> shard to read */
+};
+
+/* Whether @req is to be sent as an EC split read, and how. */
+static bool plan_ec_split_read(struct ceph_osd_request *req,
+			       struct ec_split_plan *plan)
+{
+	struct ceph_osd_client *osdc = req->r_osdc;
+	struct ceph_osd_request_target *t = &req->r_t;
+	struct ceph_pg_pool_info *pi;
+	u64 off, len, last;
+	int zone;
+	u32 i;
+
+	verify_osdc_locked(osdc);
+
+	if (!(t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
+			  CEPH_OSD_FLAG_LOCALIZE_READS)))
+		return false;
+
+	init_ec_read_extent(req);
+	off = t->ec_read_off;
+	len = t->ec_read_len;
+	if (!len || req->r_linger || osdc->abort_err ||
+	    !ec_split_data_ok(&req->r_ops[0].extent.osd_data, len))
+		return false;
+
+	/* a pool that isn't EC and sends reads nowhere else is never split */
+	pi = ceph_pg_pool_by_id(osdc->osdmap, t->base_oloc.pool);
+	if (!pi || (pi->type != CEPH_POOL_TYPE_EC && pi->read_tier < 0 &&
+		    pi->migration_target < 0 && pi->migration_root < 0))
+		return false;
+
+	/*
+	 * Any change of the acting set: a read for the primary otherwise
+	 * keeps the acting set of the map it was first planned in, and the
+	 * sub-reads would be forced to the shards' OSDs of that map.
+	 */
+	if (calc_target(osdc, t, true) == CALC_TARGET_POOL_DNE || t->paused)
+		return false;
+
+	pi = ceph_pg_pool_by_id(osdc->osdmap, t->target_oloc.pool);
+	if (!pi || !ec_direct_read_pool(t, pi))
+		return false;
+
+	plan->k = ec_data_shards(pi);
+	if (plan->k > CEPH_PG_MAX_SIZE || !pi->stripe_width ||
+	    pi->stripe_width % plan->k)
+		return false;
+
+	plan->chunk = pi->stripe_width / plan->k;
+	plan->first = div_u64(off, plan->chunk);
+	last = div_u64(off + len - 1, plan->chunk);
+	if (plan->first == last)
+		return false;	/* a direct read of one chunk */
+
+	if (READ_ONCE(osdc->ec_split_v2_unsupported))
+		return false;	/* an OSD lacks GET_INTERNAL_VERSIONS_V2 */
+
+	plan->count = min_t(u64, plan->k, last - plan->first + 1);
+	zone = ec_read_zone(osdc, t, pi, &t->acting);
+	for (i = 0; i < plan->count; i++) {
+		u64 c = plan->first + i;
+		u32 raw = do_div(c, plan->k);
+		int shard = ec_raw_to_shard(pi, raw);
+
+		if (shard >= 0)
+			shard = ec_choose_read_shard(pi, &t->acting, zone,
+						     shard);
+		if (shard < 0)
+			return false;
+		plan->shards[raw] = shard;
+	}
+	return true;
+}
+
+/*
+ * The split and the sub-requests of @plan for @req, or NULL.  This
+ * allocates the buffers that the shards are read into, which can wait for
+ * memory, so it isn't done under osdc->lock: the map updates and the
+ * replies (those of writeback among them) that take the lock would be
+ * held up behind it.
+ */
+static struct ceph_ec_split *
+prepare_ec_split_read(struct ceph_osd_request *req,
+		      const struct ec_split_plan *plan)
+{
+	u64 off = req->r_t.ec_read_off, len = req->r_t.ec_read_len;
+	struct ceph_ec_split *sp;
+	u32 i;
+
+	sp = alloc_ec_split(req, plan->chunk, plan->k, plan->count);
+	if (!sp)
+		return NULL;
+
+	for (i = 0; i < plan->count; i++) {
+		struct ec_split_sub *sub = &sp->subs[i];
+		u64 c = plan->first + i;
+		u32 raw = do_div(c, plan->k);
+
+		sp->raw_sub[raw] = i;
+		sub->len = ec_shard_bytes(off, len, plan->chunk, plan->k, raw);
+		if (init_ec_split_sub(req, sub)) {
+			ec_split_release(sp);
+			return NULL;
+		}
+	}
+	return sp;
+}
+
+/*
+ * Send @req as the EC split read @sp that was prepared for it, rather
+ * than submit it.  The osdmap may have changed since: the shards are
+ * chosen here, and if the read would no longer be split the same way,
+ * @sp is dropped and @req is submitted as usual.
+ */
+static bool submit_ec_split_read(struct ceph_osd_request *req,
+				 struct ceph_ec_split *sp, bool wrlocked)
+{
+	struct ceph_osd_request_target *t = &req->r_t;
+	struct ec_split_plan plan;
+	u32 i;
+
+	if (!plan_ec_split_read(req, &plan) || plan.chunk != sp->chunk ||
+	    plan.k != sp->k || plan.count != sp->num_subs) {
+		ec_split_release(sp);
+		return false;
+	}
+
+	for (i = 0; i < plan.count; i++) {
+		struct ec_split_sub *sub = &sp->subs[i];
+		u64 c = plan.first + i;
+		u32 raw = do_div(c, plan.k);
+
+		sub->shard = plan.shards[raw];
+		sub->req->r_t.ec_forced_shard = sub->shard;
+		sub->req->r_t.ec_forced_osd = t->acting.osds[sub->shard];
+		sub->req->r_t.ec_forced_pool = t->target_oloc.pool;
+	}
+
+	dout("%s req %p %llu~%llu over %u shards\n", __func__, req,
+	     t->ec_read_off, t->ec_read_len, plan.count);
+	sp->abort_seq = req->r_osdc->abort_seq;
+	req->r_ec_split = sp;
+	for (i = 0; i < plan.count; i++)
+		submit_request(sp->subs[i].req, NULL, wrlocked);
+	return true;
+}
+
 static void abort_request(struct ceph_osd_request *req, int err)
 {
 	dout("%s req %p tid %llu err %d\n", __func__, req, req->r_tid, err);
 
+	/* its split read is not linked to an OSD: it goes with its sub-read */
+	if (req->r_callback == ec_split_sub_cb) {
+		struct ec_split_sub *sub = req->r_priv;
+
+		if (!READ_ONCE(sub->split->abort_err))
+			WRITE_ONCE(sub->split->abort_err, err);
+	}
 	cancel_map_check(req);
 	complete_request(req, err);
 }
@@ -2612,6 +4023,8 @@ void ceph_osdc_abort_requests(struct ceph_osd_client *osdc, int err)
 	down_write(&osdc->lock);
 	for_each_request(osdc, abort_fn, &err);
 	osdc->abort_err = err;
+	osdc->abort_seq++;
+	osdc->last_abort_err = err;
 	up_write(&osdc->lock);
 }
 EXPORT_SYMBOL(ceph_osdc_abort_requests);
@@ -2663,7 +4076,7 @@ static int abort_on_full_fn(struct ceph_osd_request *req, void *arg)
 
 	if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
 	    (ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
-	     pool_full(osdc, req->r_t.base_oloc.pool))) {
+	     target_pool_full(osdc, &req->r_t))) {
 		if (!*victims) {
 			update_epoch_barrier(osdc, osdc->osdmap->epoch);
 			*victims = true;
@@ -3191,7 +4604,7 @@ static void send_linger(struct ceph_osd_linger_request *lreq)
 	req->r_linger = true;
 	mutex_unlock(&lreq->lock);
 
-	submit_request(req, true);
+	submit_request(req, NULL, true);
 }
 
 static void linger_ping_cb(struct ceph_osd_request *req)
@@ -3687,6 +5100,28 @@ static int ceph_redirect_decode(void **p, void *end,
 		goto e_inval;
 	}
 
+	if (struct_v >= 2) {
+		u8 present;
+
+		/* legacy osd_instructions */
+		ceph_decode_32_safe(p, struct_end, len, e_inval);
+		ceph_decode_skip_n(p, struct_end, len, e_inval);
+
+		ceph_decode_8_safe(p, struct_end, present, e_inval);
+		if (present) {
+			redir->migration_wm =
+			    kzalloc_obj(*redir->migration_wm, GFP_NOIO);
+			if (!redir->migration_wm) {
+				ret = -ENOMEM;
+				goto out;
+			}
+
+			ret = decode_hoid(p, struct_end, redir->migration_wm);
+			if (ret)
+				goto out;
+		}
+	}
+
 	/* skip the rest */
 	*p = struct_end;
 out:
@@ -3711,6 +5146,48 @@ struct MOSDOpReply {
 	struct ceph_request_redirect redirect;
 };
 
+/* oid, pgid, flags, result, bad_replay_version, epoch and ops */
+static int decode_MOSDOpReply_ops(void **p, void *end, struct MOSDOpReply *m,
+				  struct ceph_eversion *bad_replay_version)
+{
+	u32 len;
+	int ret;
+	int i;
+
+	ceph_decode_32_safe(p, end, len, e_inval);
+	ceph_decode_need(p, end, len, e_inval);
+	*p += len; /* skip oid */
+
+	ret = ceph_decode_pgid(p, end, &m->pgid);
+	if (ret)
+		return ret;
+
+	ceph_decode_64_safe(p, end, m->flags, e_inval);
+	ceph_decode_32_safe(p, end, m->result, e_inval);
+	ceph_decode_need(p, end, sizeof(*bad_replay_version), e_inval);
+	memcpy(bad_replay_version, *p, sizeof(*bad_replay_version));
+	*p += sizeof(*bad_replay_version);
+	ceph_decode_32_safe(p, end, m->epoch, e_inval);
+
+	ceph_decode_32_safe(p, end, m->num_ops, e_inval);
+	if (m->num_ops > ARRAY_SIZE(m->outdata_len))
+		goto e_inval;
+
+	ceph_decode_need(p, end, m->num_ops * sizeof(struct ceph_osd_op),
+			 e_inval);
+	for (i = 0; i < m->num_ops; i++) {
+		struct ceph_osd_op *op = *p;
+
+		m->outdata_len[i] = le32_to_cpu(op->payload_len);
+		*p += sizeof(*op);
+	}
+
+	return 0;
+
+e_inval:
+	return -EINVAL;
+}
+
 static int decode_MOSDOpReply(const struct ceph_msg *msg, struct MOSDOpReply *m)
 {
 	void *p = msg->front.iov_base;
@@ -3718,37 +5195,12 @@ static int decode_MOSDOpReply(const struct ceph_msg *msg, struct MOSDOpReply *m)
 	u16 version = le16_to_cpu(msg->hdr.version);
 	struct ceph_eversion bad_replay_version;
 	u8 decode_redir;
-	u32 len;
 	int ret;
 	int i;
 
-	ceph_decode_32_safe(&p, end, len, e_inval);
-	ceph_decode_need(&p, end, len, e_inval);
-	p += len; /* skip oid */
-
-	ret = ceph_decode_pgid(&p, end, &m->pgid);
+	ret = decode_MOSDOpReply_ops(&p, end, m, &bad_replay_version);
 	if (ret)
 		return ret;
-
-	ceph_decode_64_safe(&p, end, m->flags, e_inval);
-	ceph_decode_32_safe(&p, end, m->result, e_inval);
-	ceph_decode_need(&p, end, sizeof(bad_replay_version), e_inval);
-	memcpy(&bad_replay_version, p, sizeof(bad_replay_version));
-	p += sizeof(bad_replay_version);
-	ceph_decode_32_safe(&p, end, m->epoch, e_inval);
-
-	ceph_decode_32_safe(&p, end, m->num_ops, e_inval);
-	if (m->num_ops > ARRAY_SIZE(m->outdata_len))
-		goto e_inval;
-
-	ceph_decode_need(&p, end, m->num_ops * sizeof(struct ceph_osd_op),
-			 e_inval);
-	for (i = 0; i < m->num_ops; i++) {
-		struct ceph_osd_op *op = p;
-
-		m->outdata_len[i] = le32_to_cpu(op->payload_len);
-		p += sizeof(*op);
-	}
 
 	ceph_decode_32_safe(&p, end, m->retry_attempt, e_inval);
 	for (i = 0; i < m->num_ops; i++)
@@ -3787,6 +5239,158 @@ e_inval:
 	return -EINVAL;
 }
 
+/* Compare @hoid with the head of the watermark @wm. */
+static int hoid_compare_wm(const struct ceph_hobject_id *hoid,
+			   const struct ceph_hobject_id *wm)
+{
+	struct ceph_hobject_id head = *wm;
+
+	head.snapid = CEPH_NOSNAP;
+	return hoid_compare(hoid, &head);
+}
+
+static enum calc_target_result
+recalc_linger_target(struct ceph_osd_linger_request *lreq);
+
+/*
+ * Move to @resend the requests on @osd for objects of PG @pgid between
+ * its watermark @mw, if it has one, and @wm, request @tid among them.
+ */
+static void collect_migrated_requests(struct ceph_osd *osd,
+				      const struct ceph_pg *pgid,
+				      const struct migration_wm *mw,
+				      const struct ceph_hobject_id *wm,
+				      u64 tid, struct rb_root *resend)
+{
+	struct rb_node *n;
+
+	mutex_lock(&osd->lock);
+	for (n = rb_first(&osd->o_requests); n; ) {
+		struct ceph_osd_request *req =
+		    rb_entry(n, struct ceph_osd_request, r_node);
+		struct ceph_hobject_id hoid;
+
+		n = rb_next(n); /* unlink_request() */
+
+		if (ceph_pg_compare(&req->r_t.spgid.pgid, pgid))
+			continue;
+
+		hoid_fill_from_target(&hoid, &req->r_t);
+		if (req->r_tid != tid &&
+		    ((mw && hoid_compare_wm(&hoid, mw->wm) < 0) ||
+		     hoid_compare_wm(&hoid, wm) >= 0))
+			continue;
+
+		dout("%s req %p tid %llu resend\n", __func__, req, req->r_tid);
+		cancel_map_check(req);
+		unlink_request(osd, req);
+		insert_request(resend, req);
+	}
+	mutex_unlock(&osd->lock);
+}
+
+/*
+ * The source of a pool migration redirected request @tid because its
+ * object has migrated, with PG @pgid's watermark @wm.  Resend, in tid
+ * order, the requests on any OSD for objects between the old watermark and
+ * @wm, @tid among them, so that they reach the target in the order they
+ * were sent.  They keep their tids, as in a resend for a new osdmap: the
+ * source may have applied one whose reply is still to come, and the target
+ * knows the requests applied to an object it was given by them.  A late
+ * reply to the earlier attempt is ignored as such.  Then move the linger
+ * requests on @osd whose objects have migrated.  @new_mw keeps the
+ * watermark of a PG that has none yet: without it, request @tid fails with
+ * -ENOMEM rather than going back to the source.  Takes ownership of @wm
+ * and @new_mw.
+ */
+static void handle_migration_redirect(struct ceph_osd_client *osdc,
+				      struct ceph_osd *osd,
+				      const struct ceph_pg *pgid,
+				      struct ceph_hobject_id *wm,
+				      struct migration_wm *new_mw, u64 tid)
+{
+	struct migration_wm *mw;
+	struct rb_root resend = RB_ROOT;
+	struct rb_node *n;
+
+	verify_osdc_wrlocked(osdc);
+
+	mw = lookup_migration_wm(&osdc->migration_wms, pgid);
+	if (!mw && !new_mw) {
+		struct ceph_osd_request *req;
+
+		mutex_lock(&osd->lock);
+		req = lookup_request(&osd->o_requests, tid);
+		if (req)
+			complete_request(req, -ENOMEM);
+		mutex_unlock(&osd->lock);
+		free_hoid(wm);
+		return;
+	}
+
+	/* a replica or direct read is on another OSD than the primary's */
+	for (n = rb_first(&osdc->osds); n; n = rb_next(n))
+		collect_migrated_requests(rb_entry(n, struct ceph_osd, o_node),
+					  pgid, mw, wm, tid, &resend);
+	collect_migrated_requests(&osdc->homeless_osd, pgid, mw, wm, tid,
+				  &resend);
+
+	if (!mw) {
+		mw = new_mw;
+		new_mw = NULL;
+		mw->pgid = *pgid;
+		swap(mw->wm, wm);
+		insert_migration_wm(&osdc->migration_wms, mw);
+	} else if (hoid_compare(wm, mw->wm) > 0) {
+		swap(mw->wm, wm);
+	}
+	free_hoid(wm);
+	if (new_mw)
+		free_migration_wm(new_mw);
+
+	for (n = rb_first(&resend); n; ) {
+		struct ceph_osd_request *req =
+		    rb_entry(n, struct ceph_osd_request, r_node);
+
+		n = rb_next(n); /* erase_request() */
+
+		erase_request(&resend, req);
+		__submit_request(req, true);
+	}
+
+	for (n = rb_first(&osd->o_linger_requests); n; ) {
+		struct ceph_osd_linger_request *lreq =
+		    rb_entry(n, struct ceph_osd_linger_request, node);
+
+		n = rb_next(n); /* recalc_linger_target() */
+
+		if (recalc_linger_target(lreq) == CALC_TARGET_NEED_RESEND &&
+		    !osd_homeless(lreq->osd))
+			send_linger(lreq);
+	}
+}
+
+/* Forget the watermarks of PGs that are no longer migrating. */
+static void prune_migration_wms(struct ceph_osd_client *osdc)
+{
+	struct rb_node *n;
+
+	for (n = rb_first(&osdc->migration_wms); n; ) {
+		struct migration_wm *mw =
+		    rb_entry(n, struct migration_wm, node);
+		struct ceph_pg_pool_info *pi;
+
+		n = rb_next(n); /* erase_migration_wm() */
+
+		pi = ceph_pg_pool_by_id(osdc->osdmap, mw->pgid.pool);
+		if (pi && is_pg_migrating(pi, mw->pgid.seed))
+			continue;
+
+		erase_migration_wm(&osdc->migration_wms, mw);
+		free_migration_wm(mw);
+	}
+}
+
 /*
  * Handle MOSDOpReply.  Set ->r_result and call the callback if it is
  * specified.
@@ -3803,6 +5407,7 @@ static void handle_reply(struct ceph_osd *osd, struct ceph_msg *msg)
 
 	dout("%s msg %p tid %llu\n", __func__, msg, tid);
 
+	m.redirect.migration_wm = NULL;
 	down_read(&osdc->lock);
 	if (!osd_registered(osd)) {
 		dout("%s osd%d unknown\n", __func__, osd->o_osd);
@@ -3842,6 +5447,44 @@ static void handle_reply(struct ceph_osd *osd, struct ceph_msg *msg)
 		WARN_ON(1); /* MOSDOpReply v4 is assumed */
 	}
 
+	if ((req->r_flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN) &&
+	    (m.redirect.migration_wm || !ceph_oloc_empty(&m.redirect.oloc))) {
+		/*
+		 * A read that was planned for one shard isn't sent
+		 * anywhere else: it fails with -EAGAIN, as in Objecter.
+		 * The watermark of a pool migration is left alone, the
+		 * primary's redirect of the retry moves it on.
+		 */
+		dout("req %p tid %llu redirect, fail_on_eagain\n", req,
+		     req->r_tid);
+		complete_request(req, -EAGAIN);
+		goto out_unlock_session;
+	}
+
+	if (m.redirect.migration_wm) {
+		struct ceph_pg pgid = m.pgid; /* struct */
+		struct migration_wm *mw;
+
+		dout("req %p tid %llu migration redirect pool %lld\n", req,
+		     req->r_tid, m.redirect.oloc.pool);
+		mutex_unlock(&osd->lock);
+		up_read(&osdc->lock);
+
+		mw = alloc_migration_wm();
+		down_write(&osdc->lock);
+		if (osd_registered(osd)) {
+			handle_migration_redirect(osdc, osd, &pgid,
+						  m.redirect.migration_wm, mw,
+						  tid);
+		} else {
+			free_hoid(m.redirect.migration_wm);
+			if (mw)
+				free_migration_wm(mw);
+		}
+		up_write(&osdc->lock);
+		return;
+	}
+
 	if (!ceph_oloc_empty(&m.redirect.oloc)) {
 		dout("req %p tid %llu redirect pool %lld\n", req, req->r_tid,
 		     m.redirect.oloc.pool);
@@ -3861,21 +5504,23 @@ static void handle_reply(struct ceph_osd *osd, struct ceph_msg *msg)
 		goto out_unlock_osdc;
 	}
 
-	if (m.result == -EAGAIN) {
+	if (m.result == -EAGAIN &&
+	    !(req->r_flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN)) {
 		dout("req %p tid %llu EAGAIN\n", req, req->r_tid);
 		unlink_request(osd, req);
 		mutex_unlock(&osd->lock);
 
 		/*
-		 * The object is missing on the replica or not (yet)
-		 * readable.  Clear pgid to force a resend to the primary
-		 * via legacy_change.
+		 * The object is missing on the replica or shard or not
+		 * (yet) readable.  Clear pgid to force a resend to the
+		 * primary via legacy_change.
 		 */
 		req->r_t.pgid.pool = 0;
 		req->r_t.pgid.seed = 0;
 		WARN_ON(!req->r_t.used_replica);
 		req->r_flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
-				  CEPH_OSD_FLAG_LOCALIZE_READS);
+				  CEPH_OSD_FLAG_LOCALIZE_READS |
+				  CEPH_OSD_FLAG_EC_DIRECT_READ);
 		req->r_tid = 0;
 		__submit_request(req, false);
 		goto out_unlock_osdc;
@@ -3913,6 +5558,7 @@ static void handle_reply(struct ceph_osd *osd, struct ceph_msg *msg)
 	up_read(&osdc->lock);
 
 	__complete_request(req);
+	free_hoid(m.redirect.migration_wm);
 	return;
 
 fail_request:
@@ -3921,6 +5567,7 @@ out_unlock_session:
 	mutex_unlock(&osd->lock);
 out_unlock_osdc:
 	up_read(&osdc->lock);
+	free_hoid(m.redirect.migration_wm);
 }
 
 static void set_pool_was_full(struct ceph_osd_client *osdc)
@@ -3944,6 +5591,13 @@ static bool pool_cleared_full(struct ceph_osd_client *osdc, s64 pool_id)
 		return false;
 
 	return pi->was_full && !__pool_full(pi);
+}
+
+static bool target_pool_cleared_full(struct ceph_osd_client *osdc,
+				     const struct ceph_osd_request_target *t)
+{
+	return pool_cleared_full(osdc, t->base_oloc.pool) ||
+	       pool_cleared_full(osdc, t->target_oloc.pool);
 }
 
 static enum calc_target_result
@@ -3994,7 +5648,7 @@ static void scan_requests(struct ceph_osd *osd,
 		case CALC_TARGET_NO_ACTION:
 			force_resend_writes = cleared_full ||
 			    (check_pool_cleared_full &&
-			     pool_cleared_full(osdc, lreq->t.base_oloc.pool));
+			     target_pool_cleared_full(osdc, &lreq->t));
 			if (!force_resend && !force_resend_writes)
 				break;
 
@@ -4029,7 +5683,7 @@ static void scan_requests(struct ceph_osd *osd,
 		case CALC_TARGET_NO_ACTION:
 			force_resend_writes = cleared_full ||
 			    (check_pool_cleared_full &&
-			     pool_cleared_full(osdc, req->r_t.base_oloc.pool));
+			     target_pool_cleared_full(osdc, &req->r_t));
 			if (!force_resend &&
 			    (!(req->r_flags & CEPH_OSD_FLAG_WRITE) ||
 			     !force_resend_writes))
@@ -4038,10 +5692,19 @@ static void scan_requests(struct ceph_osd *osd,
 			fallthrough;
 		case CALC_TARGET_NEED_RESEND:
 			cancel_map_check(req);
+			if (req->r_flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN) {
+				complete_request(req, -EAGAIN);
+				break;
+			}
 			unlink_request(osd, req);
 			insert_request(need_resend, req);
 			break;
 		case CALC_TARGET_POOL_DNE:
+			if (req->r_flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN) {
+				cancel_map_check(req);
+				complete_request(req, -EAGAIN);
+				break;
+			}
 			check_pool_dne(req);
 			break;
 		}
@@ -4099,6 +5762,7 @@ static int handle_one_map(struct ceph_osd_client *osdc,
 	}
 
 	was_full &= !ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL);
+	prune_migration_wms(osdc);
 	scan_requests(&osdc->homeless_osd, skipped_map, was_full, true,
 		      need_resend, need_resend_linger);
 
@@ -4719,8 +6383,16 @@ bad:
 void ceph_osdc_start_request(struct ceph_osd_client *osdc,
 			     struct ceph_osd_request *req)
 {
+	struct ceph_ec_split *sp = NULL;
+	struct ec_split_plan plan;
+
 	down_read(&osdc->lock);
-	submit_request(req, false);
+	if (plan_ec_split_read(req, &plan)) {
+		up_read(&osdc->lock);
+		sp = prepare_ec_split_read(req, &plan);
+		down_read(&osdc->lock);
+	}
+	submit_request(req, sp, false);
 	up_read(&osdc->lock);
 }
 EXPORT_SYMBOL(ceph_osdc_start_request);
@@ -4741,6 +6413,8 @@ void ceph_osdc_cancel_request(struct ceph_osd_request *req)
 	down_write(&osdc->lock);
 	if (req->r_osd)
 		cancel_request(req);
+	else if (req->r_ec_split)
+		ec_split_cancel(req);
 	up_write(&osdc->lock);
 }
 EXPORT_SYMBOL(ceph_osdc_cancel_request);
@@ -5288,6 +6962,7 @@ int ceph_osdc_init(struct ceph_osd_client *osdc, struct ceph_client *client)
 	osdc->linger_requests = RB_ROOT;
 	osdc->map_checks = RB_ROOT;
 	osdc->linger_map_checks = RB_ROOT;
+	osdc->migration_wms = RB_ROOT;
 	INIT_DELAYED_WORK(&osdc->timeout_work, handle_timeout);
 	INIT_DELAYED_WORK(&osdc->osds_timeout_work, handle_osds_timeout);
 
@@ -5364,6 +7039,15 @@ void ceph_osdc_stop(struct ceph_osd_client *osdc)
 	WARN_ON(!RB_EMPTY_ROOT(&osdc->linger_map_checks));
 	WARN_ON(atomic_read(&osdc->num_requests));
 	WARN_ON(atomic_read(&osdc->num_homeless));
+
+	while (!RB_EMPTY_ROOT(&osdc->migration_wms)) {
+		struct migration_wm *mw =
+		    rb_entry(rb_first(&osdc->migration_wms),
+			     struct migration_wm, node);
+
+		erase_migration_wm(&osdc->migration_wms, mw);
+		free_migration_wm(mw);
+	}
 
 	ceph_osdmap_destroy(osdc->osdmap);
 	mempool_destroy(osdc->req_mempool);
@@ -5459,12 +7143,39 @@ static void osd_dispatch(struct ceph_connection *con, struct ceph_msg *msg)
 	ceph_msg_put(msg);
 }
 
+/* The reply buffer length of an op of an r_multi_data request. */
+static u64 plain_op_data_len(struct ceph_osd_req_op *op)
+{
+	switch (op->op) {
+	case CEPH_OSD_OP_READ:
+		return ceph_osd_data_length(&op->extent.osd_data);
+	case CEPH_OSD_OP_STAT:
+	case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
+		return ceph_osd_data_length(&op->raw_data_in);
+	default:
+		return 0;
+	}
+}
+
 /* How much sparse data was requested? */
 static u64 sparse_data_requested(struct ceph_osd_request *req)
 {
 	u64 len = 0;
 
-	if (req->r_flags & CEPH_OSD_FLAG_READ) {
+	if (req->r_multi_data) {
+		int i;
+
+		for (i = 0; i < req->r_num_ops; ++i) {
+			struct ceph_osd_req_op *op = &req->r_ops[i];
+
+			if (op->op != CEPH_OSD_OP_SPARSE_READ)
+				len += plain_op_data_len(op);
+			else if (op->extent.sparse_packed)
+				len += ceph_osd_data_length(&op->extent.osd_data);
+			else
+				len += op->extent.length;
+		}
+	} else if (req->r_flags & CEPH_OSD_FLAG_READ) {
 		int i;
 
 		for (i = 0; i < req->r_num_ops; ++i) {
@@ -5805,6 +7516,25 @@ static void advance_cursor(struct ceph_msg_data_cursor *cursor, size_t len,
 	}
 }
 
+/* The outdata length of op @i of the MOSDOpReply being received. */
+static int reply_outdata_len(const struct ceph_msg *msg, int i, u32 *len)
+{
+	void *p = msg->front.iov_base;
+	void *const end = p + msg->front.iov_len;
+	struct ceph_eversion bad_replay_version;
+	struct MOSDOpReply m;
+	int ret;
+
+	ret = decode_MOSDOpReply_ops(&p, end, &m, &bad_replay_version);
+	if (ret)
+		return ret;
+	if (i >= m.num_ops)
+		return -EINVAL;
+
+	*len = m.outdata_len[i];
+	return 0;
+}
+
 static int prep_next_sparse_read(struct ceph_connection *con,
 				 struct ceph_msg_data_cursor *cursor)
 {
@@ -5823,6 +7553,10 @@ static int prep_next_sparse_read(struct ceph_connection *con,
 	if (o->o_sparse_op_idx < 0) {
 		dout("%s: [%d] starting new sparse read req\n",
 		     __func__, o->o_osd);
+	} else if (sr->sr_plain) {
+		/* skip the rest of the plain op's buffer */
+		advance_cursor(cursor, sr->sr_plain_cap - sr->sr_plain_len,
+			       false);
 	} else {
 		u64 end;
 
@@ -5838,9 +7572,17 @@ static int prep_next_sparse_read(struct ceph_connection *con,
 		dout("%s: [%d] completed extent array len %d cursor->resid %zd\n",
 		     __func__, o->o_osd, op->extent.sparse_ext_cnt, cursor->resid);
 		/* Advance to end of data for this operation */
-		end = ceph_sparse_ext_map_end(op);
-		if (end < sr->sr_req_len)
-			advance_cursor(cursor, sr->sr_req_len - end, false);
+		if (sr->sr_packed) {
+			if (sr->sr_datalen < sr->sr_cap)
+				advance_cursor(cursor,
+					       sr->sr_cap - sr->sr_datalen,
+					       false);
+		} else {
+			end = ceph_sparse_ext_map_end(op);
+			if (end < sr->sr_req_len)
+				advance_cursor(cursor, sr->sr_req_len - end,
+					       false);
+		}
 	}
 
 	ceph_init_sparse_read(sr);
@@ -5850,6 +7592,32 @@ static int prep_next_sparse_read(struct ceph_connection *con,
 		op = &req->r_ops[o->o_sparse_op_idx];
 		if (op->op == CEPH_OSD_OP_SPARSE_READ)
 			goto found;
+		if (req->r_multi_data) {
+			u64 cap = plain_op_data_len(op);
+			u32 len;
+			int ret;
+
+			ret = reply_outdata_len(con->in_msg,
+						o->o_sparse_op_idx, &len);
+			if (ret || len > cap) {
+				spin_unlock(&o->o_requests_lock);
+				pr_warn_ratelimited("%s osd%d tid %llu op %d bad outdata len\n",
+						    __func__, o->o_osd,
+						    req->r_tid,
+						    o->o_sparse_op_idx);
+				return -EREMOTEIO;
+			}
+			if (!len) {
+				advance_cursor(cursor, cap, false);
+				continue;
+			}
+
+			sr->sr_plain = true;
+			sr->sr_plain_cap = cap;
+			sr->sr_plain_len = len;
+			spin_unlock(&o->o_requests_lock);
+			return 1;
+		}
 	}
 
 	/* reset for next sparse read request */
@@ -5860,6 +7628,8 @@ found:
 	sr->sr_req_off = op->extent.offset;
 	sr->sr_req_len = op->extent.length;
 	sr->sr_pos = sr->sr_req_off;
+	sr->sr_packed = op->extent.sparse_packed;
+	sr->sr_cap = ceph_osd_data_length(&op->extent.osd_data);
 	dout("%s: [%d] new sparse read op at idx %d 0x%llx~0x%llx\n", __func__,
 	     o->o_osd, o->o_sparse_op_idx, sr->sr_req_off, sr->sr_req_len);
 
@@ -5933,6 +7703,14 @@ next_op:
 		if (ret <= 0)
 			return ret;
 
+		if (sr->sr_plain) {
+			/* the plain op's data straight into its buffer */
+			sr->sr_state = CEPH_SPARSE_READ_PLAIN;
+			cursor->sr_resid = sr->sr_plain_len;
+			*pbuf = NULL;
+			return sr->sr_plain_len;
+		}
+
 		/* number of extents */
 		ret = sizeof(sr->sr_count);
 		*pbuf = (char *)&sr->sr_count;
@@ -5984,6 +7762,11 @@ next_op:
 					    sr->sr_datalen, len);
 			return -EREMOTEIO;
 		}
+		if (sr->sr_packed && len > sr->sr_cap) {
+			pr_warn_ratelimited("data len %llu > buffer %llu\n",
+					    len, sr->sr_cap);
+			return -EREMOTEIO;
+		}
 		sr->sr_state = CEPH_SPARSE_READ_DATA;
 		fallthrough;
 	case CEPH_SPARSE_READ_DATA:
@@ -6005,7 +7788,7 @@ next_op:
 		}
 
 		/* zero out anything from sr_pos to start of extent */
-		if (sr->sr_pos < eoff)
+		if (!sr->sr_packed && sr->sr_pos < eoff)
 			advance_cursor(cursor, eoff - sr->sr_pos, true);
 
 		/* Set position to end of extent */
@@ -6019,6 +7802,9 @@ next_op:
 		/* Bump the array index */
 		++sr->sr_index;
 		break;
+	case CEPH_SPARSE_READ_PLAIN:
+		sr->sr_state = CEPH_SPARSE_READ_HDR;
+		goto next_op;
 	}
 	return ret;
 }
