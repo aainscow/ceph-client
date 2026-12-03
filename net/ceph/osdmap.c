@@ -1020,6 +1020,7 @@ static int decode_pool(void **p, void *end, struct ceph_pg_pool_info *pi)
 
 	ceph_decode_need(p, end, 2 + 4, bad);
 	ev = ceph_decode_8(p);  /* encoding version */
+	pi->dbg_ev = ev;
 	cv = ceph_decode_8(p); /* compat version */
 	if (ev < 5) {
 		pr_warn("got v %d < 5 cv %d of ceph_pg_pool\n", ev, cv);
@@ -3292,6 +3293,43 @@ void ceph_pg_to_up_acting_osds(struct ceph_osdmap *osdmap,
 	WARN_ON(!osds_valid(up) || !osds_valid(acting));
 }
 
+/*
+ * DNM: for each PG whose primary is not first in its primary-first
+ * pg_temp, count whether the shard named is the primary's position in the
+ * pg_temp as stored (no undo) or another one (undone), and keep the last.
+ */
+atomic_t ceph_dbg_pf_offshard = ATOMIC_INIT(0);
+atomic_t ceph_dbg_pf_named_pos = ATOMIC_INIT(0);
+atomic_t ceph_dbg_pf_named_other = ATOMIC_INIT(0);
+DEFINE_SPINLOCK(ceph_dbg_pf_lock);
+char ceph_dbg_pf_last[160];
+
+static void dbg_pf_note(struct ceph_osdmap *osdmap,
+			struct ceph_pg_pool_info *pi,
+			const struct ceph_pg *pgid, int primary, int shard)
+{
+	struct ceph_pg_mapping *pg = lookup_pg_mapping(&osdmap->pg_temp, pgid);
+	int pos;
+
+	if (!pg || !(pi->flags & CEPH_POOL_FLAG_EC_OPTIMIZATIONS) ||
+	    pg->pg_temp.len != pi->size)
+		return;
+	for (pos = 0; pos < pg->pg_temp.len; pos++)
+		if (pg->pg_temp.osds[pos] == primary)
+			break;
+	if (!pos || pos == pg->pg_temp.len)
+		return;
+	atomic_inc(&ceph_dbg_pf_offshard);
+	atomic_inc(shard == pos ? &ceph_dbg_pf_named_pos :
+				  &ceph_dbg_pf_named_other);
+	spin_lock(&ceph_dbg_pf_lock);
+	snprintf(ceph_dbg_pf_last, sizeof(ceph_dbg_pf_last),
+		 "e%u pg %llu.%x osd%d pos %d shard %d ev %u nonprimary %*pbl",
+		 osdmap->epoch, pgid->pool, pgid->seed, primary, pos, shard,
+		 pi->dbg_ev, CEPH_POOL_MAX_SHARDS, pi->nonprimary_shards);
+	spin_unlock(&ceph_dbg_pf_lock);
+}
+
 bool ceph_pg_to_primary_shard(struct ceph_osdmap *osdmap,
 			      struct ceph_pg_pool_info *pi,
 			      const struct ceph_pg *raw_pgid,
@@ -3334,6 +3372,7 @@ bool ceph_pg_to_primary_shard(struct ceph_osdmap *osdmap,
 	if (shard < 0)
 		return false;
 
+	dbg_pf_note(osdmap, pi, &pgid, acting.primary, shard);
 	spgid->pgid = pgid; /* struct */
 	spgid->shard = shard;
 	return true;

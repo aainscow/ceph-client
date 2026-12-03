@@ -83,6 +83,9 @@ static int osdmap_show(struct seq_file *s, void *p)
 			   pi->pg_num, pi->pg_num_mask, pi->flags,
 			   pi->last_force_request_resend, pi->read_tier,
 			   pi->write_tier);
+		seq_printf(s, "pool_dbg %lld ev %u num_zones %u nonprimary_shards %*pbl\n",
+			   pi->id, pi->dbg_ev, pi->num_zones,
+			   CEPH_POOL_MAX_SHARDS, pi->nonprimary_shards);
 		if (pi->migration_src < 0 && pi->migration_target < 0 &&
 		    pi->migration_root < 0)
 			continue;
@@ -399,6 +402,13 @@ static int osdc_show(struct seq_file *s, void *pp)
 
 		dump_backoffs(s, osd);
 	}
+
+	spin_lock(&ceph_dbg_pf_lock);
+	seq_printf(s, "PF_DEBUG offshard %d named_pos %d named_other %d last %s\n",
+		   atomic_read(&ceph_dbg_pf_offshard),
+		   atomic_read(&ceph_dbg_pf_named_pos),
+		   atomic_read(&ceph_dbg_pf_named_other), ceph_dbg_pf_last);
+	spin_unlock(&ceph_dbg_pf_lock);
 
 	up_read(&osdc->lock);
 	return 0;
