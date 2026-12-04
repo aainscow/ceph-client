@@ -417,8 +417,53 @@ static int client_options_show(struct seq_file *s, void *p)
 	return 0;
 }
 
+static void pgmap_osds(struct seq_file *s, const struct ceph_osds *o)
+{
+	int i;
+
+	seq_puts(s, "([");
+	for (i = 0; i < o->size; i++)
+		seq_printf(s, "%s%d", i ? "," : "", o->osds[i]);
+	seq_printf(s, "], p%d)", o->primary);
+}
+
+/* DNM: every PG's up and acting set as this client computes them */
+static int pgmap_show(struct seq_file *s, void *p)
+{
+	struct ceph_client *client = s->private;
+	struct ceph_osd_client *osdc = &client->osdc;
+	struct ceph_osdmap *map;
+	struct rb_node *n;
+
+	down_read(&osdc->lock);
+	map = osdc->osdmap;
+	if (!map)
+		goto out_unlock;
+
+	seq_printf(s, "epoch %u\n", map->epoch);
+	for (n = rb_first(&map->pg_pools); n; n = rb_next(n)) {
+		struct ceph_pg_pool_info *pi =
+			rb_entry(n, struct ceph_pg_pool_info, node);
+		struct ceph_pg pgid = { .pool = pi->id };
+		struct ceph_osds up, acting;
+
+		for (pgid.seed = 0; pgid.seed < pi->pg_num; pgid.seed++) {
+			ceph_pg_to_up_acting_osds(map, pi, &pgid, &up, &acting);
+			seq_printf(s, "%llu.%x up ", pgid.pool, pgid.seed);
+			pgmap_osds(s, &up);
+			seq_puts(s, " acting ");
+			pgmap_osds(s, &acting);
+			seq_putc(s, '\n');
+		}
+	}
+out_unlock:
+	up_read(&osdc->lock);
+	return 0;
+}
+
 DEFINE_SHOW_ATTRIBUTE(monmap);
 DEFINE_SHOW_ATTRIBUTE(osdmap);
+DEFINE_SHOW_ATTRIBUTE(pgmap);
 DEFINE_SHOW_ATTRIBUTE(monc);
 DEFINE_SHOW_ATTRIBUTE(osdc);
 DEFINE_SHOW_ATTRIBUTE(client_options);
@@ -467,6 +512,9 @@ void ceph_debugfs_client_init(struct ceph_client *client)
 					client->debugfs_dir,
 					client,
 					&osdmap_fops);
+
+	debugfs_create_file("pgmap", 0400, client->debugfs_dir, client,
+			    &pgmap_fops);
 
 	client->debugfs_options = debugfs_create_file("client_options",
 					0400,
