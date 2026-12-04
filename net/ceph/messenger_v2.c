@@ -12,6 +12,7 @@
 #include <crypto/utils.h>
 #include <linux/bvec.h>
 #include <linux/crc32c.h>
+#include <linux/delay.h>
 #include <linux/fips.h>
 #include <linux/net.h>
 #include <linux/scatterlist.h>
@@ -2552,6 +2553,8 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 
 	buf_cnt = take_conn_bufs(con, bufs);
 	mutex_unlock(&con->mutex);
+	/* DNM: widen the window in which the connection can be closed */
+	usleep_range(2000, 3000);
 	session_key_len = 0;
 	con_secret_len = 0;
 	ret = con->ops->handle_auth_done(con, global_id, p, payload_len,
