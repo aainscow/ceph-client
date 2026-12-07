@@ -340,6 +340,39 @@ static void free_conn_bufs(struct ceph_connection *con)
 		kvfree(con->v2.conn_bufs[--con->v2.conn_buf_cnt]);
 }
 
+/*
+ * The auth handlers run without con->mutex, on the frame being processed
+ * and the frame being prepared, both in connection buffers.  Keep the
+ * buffers from ceph_con_close() until con->mutex is taken again: then put
+ * them back if the connection is still in @state, else free them.
+ */
+static int take_conn_bufs(struct ceph_connection *con, void **bufs)
+{
+	int cnt = con->v2.conn_buf_cnt;
+
+	lockdep_assert_held(&con->mutex);
+
+	memcpy(bufs, con->v2.conn_bufs, cnt * sizeof(*bufs));
+	con->v2.conn_buf_cnt = 0;
+	return cnt;
+}
+
+static void put_back_conn_bufs(struct ceph_connection *con, int state,
+			       void **bufs, int cnt)
+{
+	lockdep_assert_held(&con->mutex);
+
+	if (con->state != state) {
+		while (cnt)
+			kvfree(bufs[--cnt]);
+		return;
+	}
+
+	WARN_ON(con->v2.conn_buf_cnt);
+	memcpy(con->v2.conn_bufs, bufs, cnt * sizeof(*bufs));
+	con->v2.conn_buf_cnt = cnt;
+}
+
 static void add_in_sign_kvec(struct ceph_connection *con, void *buf, int len)
 {
 	lockdep_assert_held(&con->mutex);
@@ -1425,6 +1458,8 @@ static int prepare_auth_request(struct ceph_connection *con)
 {
 	void *authorizer, *authorizer_copy;
 	int ctrl_len, authorizer_len;
+	void *bufs[ARRAY_SIZE(con->v2.conn_bufs)];
+	int buf_cnt;
 	void *buf;
 	int ret;
 
@@ -1435,10 +1470,12 @@ static int prepare_auth_request(struct ceph_connection *con)
 	if (!buf)
 		return -ENOMEM;
 
+	buf_cnt = take_conn_bufs(con, bufs);
 	mutex_unlock(&con->mutex);
 	ret = con->ops->get_auth_request(con, CTRL_BODY(buf), &ctrl_len,
 					 &authorizer, &authorizer_len);
 	mutex_lock(&con->mutex);
+	put_back_conn_bufs(con, CEPH_CON_S_V2_HELLO, bufs, buf_cnt);
 	if (con->state != CEPH_CON_S_V2_HELLO) {
 		dout("%s con %p state changed to %d\n", __func__, con,
 		     con->state);
@@ -1463,7 +1500,9 @@ static int prepare_auth_request_more(struct ceph_connection *con,
 				     void *reply, int reply_len)
 {
 	int ctrl_len, authorizer_len;
+	void *bufs[ARRAY_SIZE(con->v2.conn_bufs)];
 	void *authorizer;
+	int buf_cnt;
 	void *buf;
 	int ret;
 
@@ -1474,11 +1513,13 @@ static int prepare_auth_request_more(struct ceph_connection *con,
 	if (!buf)
 		return -ENOMEM;
 
+	buf_cnt = take_conn_bufs(con, bufs);
 	mutex_unlock(&con->mutex);
 	ret = con->ops->handle_auth_reply_more(con, reply, reply_len,
 					       CTRL_BODY(buf), &ctrl_len,
 					       &authorizer, &authorizer_len);
 	mutex_lock(&con->mutex);
+	put_back_conn_bufs(con, CEPH_CON_S_V2_AUTH, bufs, buf_cnt);
 	if (con->state != CEPH_CON_S_V2_AUTH) {
 		dout("%s con %p state changed to %d\n", __func__, con,
 		     con->state);
@@ -2486,7 +2527,9 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 	u8 con_secret_buf[CEPH_MAX_CON_SECRET_LEN + 16];
 	u8 *con_secret = PTR_ALIGN(&con_secret_buf[0], 16);
 	int session_key_len, con_secret_len;
+	void *bufs[ARRAY_SIZE(con->v2.conn_bufs)];
 	int payload_len;
+	int buf_cnt;
 	u64 global_id;
 	int ret;
 
@@ -2506,6 +2549,7 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 	dout("%s con %p global_id %llu con_mode %d payload_len %d\n",
 	     __func__, con, global_id, con->v2.con_mode, payload_len);
 
+	buf_cnt = take_conn_bufs(con, bufs);
 	mutex_unlock(&con->mutex);
 	session_key_len = 0;
 	con_secret_len = 0;
@@ -2513,6 +2557,7 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 					 session_key, &session_key_len,
 					 con_secret, &con_secret_len);
 	mutex_lock(&con->mutex);
+	put_back_conn_bufs(con, CEPH_CON_S_V2_AUTH, bufs, buf_cnt);
 	if (con->state != CEPH_CON_S_V2_AUTH) {
 		dout("%s con %p state changed to %d\n", __func__, con,
 		     con->state);
