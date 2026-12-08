@@ -1481,6 +1481,10 @@ static int mon_handle_auth_done(struct ceph_connection *con,
 	int ret;
 
 	mutex_lock(&monc->mutex);
+	if (monc->cur_mon < 0) {
+		mutex_unlock(&monc->mutex);
+		return -EAGAIN;
+	}
 	WARN_ON(!monc->hunting);
 	was_authed = ceph_auth_is_authenticated(monc->auth);
 	ret = ceph_auth_handle_reply_done(monc->auth, global_id,
@@ -1503,6 +1507,10 @@ static int mon_handle_auth_bad_method(struct ceph_connection *con,
 	bool was_authed;
 
 	mutex_lock(&monc->mutex);
+	if (monc->cur_mon < 0) {
+		mutex_unlock(&monc->mutex);
+		return -EAGAIN;
+	}
 	WARN_ON(!monc->hunting);
 	was_authed = ceph_auth_is_authenticated(monc->auth);
 	ceph_auth_handle_bad_method(monc->auth, used_proto, result,
