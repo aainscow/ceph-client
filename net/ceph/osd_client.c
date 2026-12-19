@@ -484,6 +484,7 @@ static void target_copy(struct ceph_osd_request_target *dest,
 	dest->ec_forced_osd = src->ec_forced_osd;
 	dest->ec_forced_pool = src->ec_forced_pool;
 	dest->paused = src->paused;
+	dest->ask_source = src->ask_source;
 
 	dest->epoch = src->epoch;
 	dest->last_force_resend = src->last_force_resend;
@@ -1867,12 +1868,15 @@ EXPORT_SYMBOL(ceph_object_locator_to_current_pg);
  * flagged EIO on the way are sent to it, for its OSDs to fail them.
  *
  * @force_resend: the pool has @t sent again in this epoch, as the monitors
- * make it do each time a migration changes where requests go.  The source
- * may have applied the request by then, with the reply still to come, and
- * only the source knows: an object that was deleted, for one, took no
- * record of its requests to the target.  So such a request goes to the
- * source although its PG has migrated, to be answered from the log there
- * or redirected.
+ * make it do each time a migration changes where requests go, or @t is a
+ * write that was in flight in such an epoch, or across osdmaps the client
+ * skipped, and the source has not redirected it since (->ask_source).  The
+ * source may have applied the request by then, with the reply still to
+ * come, and only the source knows: an object that was deleted, for one,
+ * took no record of its requests to the target.  So such a request goes to
+ * the source although its PG has migrated, to be answered from the log
+ * there or redirected.  The epoch alone is not enough: one osdmap message
+ * can carry it and later ones, and then the request is sent for the last.
  */
 static int calc_migration_target(struct ceph_osd_client *osdc,
 				 struct ceph_osd_request_target *t,
@@ -2013,7 +2017,10 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 			      CEPH_OSD_FLAG_LOCALIZE_READS);
 
 	checked_pool = t->target_oloc.pool;
-	if (calc_migration_target(osdc, t, &pi, force_resend)) {
+	if (force_resend && is_write)
+		t->ask_source = true;
+	if (calc_migration_target(osdc, t, &pi,
+				  force_resend || t->ask_source)) {
 		t->osd = CEPH_HOMELESS_OSD;
 		ct_res = CALC_TARGET_POOL_DNE;
 		goto out;
@@ -5400,6 +5407,8 @@ static void collect_migrated_requests(struct ceph_osd *osd,
 			continue;
 
 		dout("%s req %p tid %llu resend\n", __func__, req, req->r_tid);
+		if (req->r_tid == tid)
+			req->r_t.ask_source = false;	/* the source's answer */
 		cancel_map_check(req);
 		unlink_request(osd, req);
 		insert_request(resend, req);
@@ -5823,6 +5832,9 @@ static void scan_requests(struct ceph_osd *osd,
 		n = rb_next(n); /* unlink_request(), check_pool_dne() */
 
 		dout("%s req %p tid %llu\n", __func__, req, req->r_tid);
+		/* a skipped osdmap may have had requests resent */
+		if (force_resend && (req->r_flags & CEPH_OSD_FLAG_WRITE))
+			req->r_t.ask_source = true;
 		ct_res = calc_target(osdc, &req->r_t, false);
 		switch (ct_res) {
 		case CALC_TARGET_NO_ACTION:
