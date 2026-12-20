@@ -804,12 +804,30 @@ int ceph_pg_poolid_by_name(struct ceph_osdmap *map, const char *name)
 }
 EXPORT_SYMBOL(ceph_pg_poolid_by_name);
 
+/*
+ * The flags of pool @id, with the full flags of the pool that holds its
+ * data if it has migrated: a file layout keeps the id of the pool it was
+ * made for, which is then a stub that never gets full.  Every stub of a
+ * migration chain names the newest pool as its target.
+ */
 u64 ceph_pg_pool_flags(struct ceph_osdmap *map, u64 id)
 {
-	struct ceph_pg_pool_info *pi;
+	struct ceph_pg_pool_info *pi, *tpi;
+	u64 flags;
 
 	pi = lookup_pg_pool(&map->pg_pools, id);
-	return pi ? pi->flags : 0;
+	if (!pi)
+		return 0;
+
+	flags = pi->flags;
+	if (pi->migration_target >= 0) {
+		tpi = lookup_pg_pool(&map->pg_pools, pi->migration_target);
+		if (tpi)
+			flags |= tpi->flags & (CEPH_POOL_FLAG_FULL |
+					       CEPH_POOL_FLAG_FULL_QUOTA |
+					       CEPH_POOL_FLAG_NEARFULL);
+	}
+	return flags;
 }
 EXPORT_SYMBOL(ceph_pg_pool_flags);
 
