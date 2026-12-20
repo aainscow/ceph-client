@@ -775,6 +775,28 @@ struct ceph_pg_pool_info *ceph_pg_pool_by_id(struct ceph_osdmap *map, u64 id)
 	return lookup_pg_pool(&map->pg_pools, id);
 }
 
+/*
+ * The pool that holds the data of pool @pi now: a pool migration source
+ * stub keeps its id but none of the data, and every stub of a migration
+ * chain names the newest pool as its target.
+ */
+struct ceph_pg_pool_info *
+ceph_pg_pool_migration_tip(struct ceph_osdmap *map,
+			   struct ceph_pg_pool_info *pi)
+{
+	struct ceph_pg_pool_info *tpi = NULL;
+
+	if (pi->migration_target >= 0)
+		tpi = lookup_pg_pool(&map->pg_pools, pi->migration_target);
+	return tpi ?: pi;
+}
+
+/*
+ * After a pool migration the pool's name belongs to the migration target
+ * and a source stub is named .migrate-N, while ids stored before it (a
+ * file layout's, a clone's parent's) are the stub's: name a stub by the
+ * pool that holds its data now.
+ */
 const char *ceph_pg_pool_name_by_id(struct ceph_osdmap *map, u64 id)
 {
 	struct ceph_pg_pool_info *pi;
@@ -786,7 +808,7 @@ const char *ceph_pg_pool_name_by_id(struct ceph_osdmap *map, u64 id)
 		return NULL;
 
 	pi = lookup_pg_pool(&map->pg_pools, id);
-	return pi ? pi->name : NULL;
+	return pi ? ceph_pg_pool_migration_tip(map, pi)->name : NULL;
 }
 EXPORT_SYMBOL(ceph_pg_pool_name_by_id);
 
@@ -807,29 +829,41 @@ EXPORT_SYMBOL(ceph_pg_poolid_by_name);
 /*
  * The flags of pool @id, with the full flags of the pool that holds its
  * data if it has migrated: a file layout keeps the id of the pool it was
- * made for, which is then a stub that never gets full.  Every stub of a
- * migration chain names the newest pool as its target.
+ * made for, which is then a stub that never gets full.
  */
 u64 ceph_pg_pool_flags(struct ceph_osdmap *map, u64 id)
 {
-	struct ceph_pg_pool_info *pi, *tpi;
-	u64 flags;
+	struct ceph_pg_pool_info *pi;
 
 	pi = lookup_pg_pool(&map->pg_pools, id);
 	if (!pi)
 		return 0;
 
-	flags = pi->flags;
-	if (pi->migration_target >= 0) {
-		tpi = lookup_pg_pool(&map->pg_pools, pi->migration_target);
-		if (tpi)
-			flags |= tpi->flags & (CEPH_POOL_FLAG_FULL |
-					       CEPH_POOL_FLAG_FULL_QUOTA |
-					       CEPH_POOL_FLAG_NEARFULL);
-	}
-	return flags;
+	return pi->flags | (ceph_pg_pool_migration_tip(map, pi)->flags &
+			    (CEPH_POOL_FLAG_FULL | CEPH_POOL_FLAG_FULL_QUOTA |
+			     CEPH_POOL_FLAG_NEARFULL));
 }
 EXPORT_SYMBOL(ceph_pg_pool_flags);
+
+/*
+ * The id that names pool @id in comparisons: the root of its pool
+ * migration chain, else @id.  An id stored before a migration (the
+ * stub's) and one looked up by name after it (the target's) give the
+ * same value.
+ */
+u64 ceph_pg_pool_migration_root(struct ceph_osdmap *map, u64 id)
+{
+	struct ceph_pg_pool_info *pi;
+
+	pi = lookup_pg_pool(&map->pg_pools, id);
+	if (pi) {
+		pi = ceph_pg_pool_migration_tip(map, pi);
+		if (pi->migration_root >= 0)
+			return pi->migration_root;
+	}
+	return id;
+}
+EXPORT_SYMBOL(ceph_pg_pool_migration_root);
 
 static void __remove_pg_pool(struct rb_root *root, struct ceph_pg_pool_info *pi)
 {
