@@ -2858,7 +2858,14 @@ static bool sparse_read_overflows(struct ceph_osd_request *req)
 		struct ceph_osd_req_op *op = &req->r_ops[i];
 		u64 data_len;
 
-		if (op->op != CEPH_OSD_OP_SPARSE_READ)
+		/*
+		 * A packed sub-read of an EC split read takes the extents'
+		 * data back to back, and its buffer holds the shard's part of
+		 * the range only: the sparse reader stops a shard that sends
+		 * more than that.
+		 */
+		if (op->op != CEPH_OSD_OP_SPARSE_READ ||
+		    op->extent.sparse_packed)
 			continue;
 
 		data_len = ceph_osd_data_length(&op->extent.osd_data);
