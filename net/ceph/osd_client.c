@@ -3768,19 +3768,12 @@ static void ec_split_finish(struct ceph_ec_split *sp)
 		pr_notice("OSDs don't support get-internal-versions-v2, EC split reads go to the primary for the lifetime of this client instance\n");
 	}
 
-	/*
-	 * A sub-read that libceph aborted or timed out, not one that an OSD
-	 * failed: the read would have been aborted or timed out as well, so
-	 * it fails with that error instead of going to the primary.
-	 */
-	abort_err = READ_ONCE(sp->abort_err);
-	done = !abort_err && ok == sp->num_subs &&
-	       ec_split_versions_match(sp);
+	done = ok == sp->num_subs && ec_split_versions_match(sp);
 	/* extents that can't be merged send the read to the primary too */
 	if (done && sparse && ec_split_merge_extents(sp, &map))
 		done = false;
-	absent = !abort_err && enoent == sp->num_subs;
-	resend = !done && !absent && !abort_err;
+	absent = enoent == sp->num_subs;
+	resend = !done && !absent;
 
 	/*
 	 * ceph_osdc_cancel_request() cancels the read either before this or
@@ -3792,25 +3785,30 @@ static void ec_split_finish(struct ceph_ec_split *sp)
 	else
 		down_read(&osdc->lock);
 
+	/*
+	 * A sub-read that libceph aborted or timed out, not one that an OSD
+	 * failed: the read would have been aborted or timed out as well, so
+	 * it fails with that error.  So does a read that an abort of the
+	 * client's requests didn't find, because none of its sub-reads was
+	 * linked to an OSD at the time, also if the abort is over.  Both are
+	 * checked under osdc->lock, which an abort holds for write.
+	 */
+	abort_err = READ_ONCE(sp->abort_err);
+	if (!abort_err && sp->abort_seq != osdc->abort_seq)
+		abort_err = osdc->last_abort_err;
+
 	/* a cancelled read may have been freed already */
 	if (atomic_cmpxchg(&sp->state, EC_SPLIT_RUNNING,
 			   EC_SPLIT_FINISHING) != EC_SPLIT_RUNNING) {
 		req = NULL;
+	} else if (abort_err) {
+		ec_split_complete(req, abort_err);
 	} else if (done) {
 		ec_split_complete(req, sparse ?
 				  ec_split_assemble_sparse(sp, &map) :
 				  ec_split_assemble(sp));
 	} else if (absent) {
 		ec_split_complete(req, -ENOENT);
-	} else if (abort_err) {
-		ec_split_complete(req, abort_err);
-	} else if (sp->abort_seq != osdc->abort_seq) {
-		/*
-		 * The client's requests were aborted while this one was out,
-		 * where the abort didn't find it: fail it as well, also if the
-		 * abort is over.
-		 */
-		ec_split_complete(req, osdc->last_abort_err);
 	} else {
 		dout("%s req %p to the primary\n", __func__, req);
 		req->r_ec_split = NULL;
