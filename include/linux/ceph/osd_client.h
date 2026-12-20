@@ -247,6 +247,7 @@ struct ceph_osd_request_target {
 	int ec_forced_osd;                 /* ditto: the OSD it was on */
 	s64 ec_forced_pool;                /* ditto: the pool it was in */
 	bool paused;
+	bool ask_source;                   /* see calc_migration_target() */
 
 	u32 epoch;
 	u32 last_force_resend;
