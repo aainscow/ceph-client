@@ -1731,3 +1731,7 @@ void ceph_con_v1_reset_protocol(struct ceph_connection *con)
 
 	con->v1.out_skip = 0;
 }
+
+#if IS_ENABLED(CONFIG_CEPH_LIB_KUNIT_TEST)
+#include "messenger_v1_kunit.c"
+#endif

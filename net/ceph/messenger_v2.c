@@ -4036,3 +4036,7 @@ void ceph_con_v2_reset_protocol(struct ceph_connection *con)
 		con->v2.gcm_tfm = NULL;
 	}
 }
+
+#if IS_ENABLED(CONFIG_CEPH_LIB_KUNIT_TEST)
+#include "messenger_v2_kunit.c"
+#endif
