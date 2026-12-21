@@ -475,6 +475,7 @@ static void target_copy(struct ceph_osd_request_target *dest,
 	dest->ec_forced_osd = src->ec_forced_osd;
 	dest->ec_forced_pool = src->ec_forced_pool;
 	dest->paused = src->paused;
+	dest->ask_source = src->ask_source;
 
 	dest->epoch = src->epoch;
 	dest->last_force_resend = src->last_force_resend;
@@ -1812,6 +1813,44 @@ static bool has_pg_migrated(const struct ceph_pg_pool_info *pi, u32 seed)
 }
 
 /*
+ * The PG that holds @oid now, for placement hints: after a pool migration
+ * the migration target's, unless the target is still migrating and the
+ * object's PG in its source has not migrated yet.  Requests are routed
+ * with more state, the watermarks of the PGs that are migrating.
+ */
+int ceph_object_locator_to_current_pg(struct ceph_osdmap *map,
+				      const struct ceph_object_id *oid,
+				      const struct ceph_object_locator *oloc,
+				      struct ceph_pg *raw_pgid)
+{
+	struct ceph_object_locator loc = *oloc;
+	struct ceph_pg_pool_info *pi, *spi;
+
+	pi = ceph_pg_pool_by_id(map, oloc->pool);
+	if (!pi)
+		return -ENOENT;
+
+	pi = ceph_pg_pool_migration_tip(map, pi);
+	if (pi->id != oloc->pool && pi->migration_src >= 0) {
+		spi = ceph_pg_pool_by_id(map, pi->migration_src);
+		if (spi) {
+			loc.pool = spi->id;
+			__ceph_object_locator_to_pg(spi, oid, &loc, raw_pgid);
+			if (!has_pg_migrated(spi,
+					     ceph_stable_mod(raw_pgid->seed,
+							     spi->pg_num,
+							     spi->pg_num_mask)))
+				return 0;
+		}
+	}
+
+	loc.pool = pi->id;
+	__ceph_object_locator_to_pg(pi, oid, &loc, raw_pgid);
+	return 0;
+}
+EXPORT_SYMBOL(ceph_object_locator_to_current_pg);
+
+/*
  * While its pool takes part in a pool migration, send @t to the pool
  * that holds the object, as Objecter does.  The tip of a migration chain
  * carries the pool's name, so go back to the chain's root first, then to
@@ -1820,12 +1859,15 @@ static bool has_pg_migrated(const struct ceph_pg_pool_info *pi, u32 seed)
  * flagged EIO on the way are sent to it, for its OSDs to fail them.
  *
  * @force_resend: the pool has @t sent again in this epoch, as the monitors
- * make it do each time a migration changes where requests go.  The source
- * may have applied the request by then, with the reply still to come, and
- * only the source knows: an object that was deleted, for one, took no
- * record of its requests to the target.  So such a request goes to the
- * source although its PG has migrated, to be answered from the log there
- * or redirected.
+ * make it do each time a migration changes where requests go, or @t is a
+ * write that was in flight in such an epoch, or across osdmaps the client
+ * skipped, and the source has not redirected it since (->ask_source).  The
+ * source may have applied the request by then, with the reply still to
+ * come, and only the source knows: an object that was deleted, for one,
+ * took no record of its requests to the target.  So such a request goes to
+ * the source although its PG has migrated, to be answered from the log
+ * there or redirected.  The epoch alone is not enough: one osdmap message
+ * can carry it and later ones, and then the request is sent for the last.
  */
 static int calc_migration_target(struct ceph_osd_client *osdc,
 				 struct ceph_osd_request_target *t,
@@ -1966,7 +2008,10 @@ static enum calc_target_result calc_target(struct ceph_osd_client *osdc,
 			      CEPH_OSD_FLAG_LOCALIZE_READS);
 
 	checked_pool = t->target_oloc.pool;
-	if (calc_migration_target(osdc, t, &pi, force_resend)) {
+	if (force_resend && is_write)
+		t->ask_source = true;
+	if (calc_migration_target(osdc, t, &pi,
+				  force_resend || t->ask_source)) {
 		t->osd = CEPH_HOMELESS_OSD;
 		ct_res = CALC_TARGET_POOL_DNE;
 		goto out;
@@ -2858,7 +2903,14 @@ static bool sparse_read_overflows(struct ceph_osd_request *req)
 		struct ceph_osd_req_op *op = &req->r_ops[i];
 		u64 data_len;
 
-		if (op->op != CEPH_OSD_OP_SPARSE_READ)
+		/*
+		 * A packed sub-read of an EC split read takes the extents'
+		 * data back to back, and its buffer holds the shard's part of
+		 * the range only: the sparse reader stops a shard that sends
+		 * more than that.
+		 */
+		if (op->op != CEPH_OSD_OP_SPARSE_READ ||
+		    op->extent.sparse_packed)
 			continue;
 
 		data_len = ceph_osd_data_length(&op->extent.osd_data);
@@ -3716,19 +3768,12 @@ static void ec_split_finish(struct ceph_ec_split *sp)
 		pr_notice("OSDs don't support get-internal-versions-v2, EC split reads go to the primary for the lifetime of this client instance\n");
 	}
 
-	/*
-	 * A sub-read that libceph aborted or timed out, not one that an OSD
-	 * failed: the read would have been aborted or timed out as well, so
-	 * it fails with that error instead of going to the primary.
-	 */
-	abort_err = READ_ONCE(sp->abort_err);
-	done = !abort_err && ok == sp->num_subs &&
-	       ec_split_versions_match(sp);
+	done = ok == sp->num_subs && ec_split_versions_match(sp);
 	/* extents that can't be merged send the read to the primary too */
 	if (done && sparse && ec_split_merge_extents(sp, &map))
 		done = false;
-	absent = !abort_err && enoent == sp->num_subs;
-	resend = !done && !absent && !abort_err;
+	absent = enoent == sp->num_subs;
+	resend = !done && !absent;
 
 	/*
 	 * ceph_osdc_cancel_request() cancels the read either before this or
@@ -3740,25 +3785,30 @@ static void ec_split_finish(struct ceph_ec_split *sp)
 	else
 		down_read(&osdc->lock);
 
+	/*
+	 * A sub-read that libceph aborted or timed out, not one that an OSD
+	 * failed: the read would have been aborted or timed out as well, so
+	 * it fails with that error.  So does a read that an abort of the
+	 * client's requests didn't find, because none of its sub-reads was
+	 * linked to an OSD at the time, also if the abort is over.  Both are
+	 * checked under osdc->lock, which an abort holds for write.
+	 */
+	abort_err = READ_ONCE(sp->abort_err);
+	if (!abort_err && sp->abort_seq != osdc->abort_seq)
+		abort_err = osdc->last_abort_err;
+
 	/* a cancelled read may have been freed already */
 	if (atomic_cmpxchg(&sp->state, EC_SPLIT_RUNNING,
 			   EC_SPLIT_FINISHING) != EC_SPLIT_RUNNING) {
 		req = NULL;
+	} else if (abort_err) {
+		ec_split_complete(req, abort_err);
 	} else if (done) {
 		ec_split_complete(req, sparse ?
 				  ec_split_assemble_sparse(sp, &map) :
 				  ec_split_assemble(sp));
 	} else if (absent) {
 		ec_split_complete(req, -ENOENT);
-	} else if (abort_err) {
-		ec_split_complete(req, abort_err);
-	} else if (sp->abort_seq != osdc->abort_seq) {
-		/*
-		 * The client's requests were aborted while this one was out,
-		 * where the abort didn't find it: fail it as well, also if the
-		 * abort is over.
-		 */
-		ec_split_complete(req, osdc->last_abort_err);
 	} else {
 		dout("%s req %p to the primary\n", __func__, req);
 		req->r_ec_split = NULL;
@@ -5341,6 +5391,8 @@ static void collect_migrated_requests(struct ceph_osd *osd,
 			continue;
 
 		dout("%s req %p tid %llu resend\n", __func__, req, req->r_tid);
+		if (req->r_tid == tid)
+			req->r_t.ask_source = false;	/* the source's answer */
 		cancel_map_check(req);
 		unlink_request(osd, req);
 		insert_request(resend, req);
@@ -5737,6 +5789,9 @@ static void scan_requests(struct ceph_osd *osd,
 		n = rb_next(n); /* unlink_request(), check_pool_dne() */
 
 		dout("%s req %p tid %llu\n", __func__, req, req->r_tid);
+		/* a skipped osdmap may have had requests resent */
+		if (force_resend && (req->r_flags & CEPH_OSD_FLAG_WRITE))
+			req->r_t.ask_source = true;
 		ct_res = calc_target(osdc, &req->r_t, false);
 		switch (ct_res) {
 		case CALC_TARGET_NO_ACTION:
@@ -6326,10 +6381,12 @@ static void handle_backoff_unblock(struct ceph_osd *osd,
 			 * Match against @m, not @backoff -- the PG may
 			 * have split on the OSD.
 			 */
-			if (target_contained_by(&req->r_t, m->begin, m->end)) {
+			if (target_contained_by(&req->r_t, m->begin, m->end) &&
+			    !req->r_t.paused) {
 				/*
 				 * If no other installed backoff applies,
-				 * resend.
+				 * resend.  A paused request is sent when the
+				 * osdmap that unpauses it arrives.
 				 */
 				send_request(req);
 			}
