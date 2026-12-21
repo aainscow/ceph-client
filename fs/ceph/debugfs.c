@@ -52,7 +52,6 @@ static const struct ceph_session_feature_desc ceph_session_feature_table[] = {
 	{ CEPHFS_FEATURE_NEW_SNAPREALM_INFO, "NEW_SNAPREALM_INFO" },
 	{ CEPHFS_FEATURE_HAS_OWNER_UIDGID, "HAS_OWNER_UIDGID" },
 	{ CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK, "MDS_AUTH_CAPS_CHECK" },
-	{ CEPHFS_FEATURE_SUBVOLUME_METRICS, "SUBVOLUME_METRICS" },
 };
 
 static int mdsmap_show(struct seq_file *s, void *p)
@@ -557,6 +556,7 @@ static int metric_features_show(struct seq_file *s, void *p)
 	struct ceph_fs_client *fsc = s->private;
 	struct ceph_mds_client *mdsc = fsc->mdsc;
 	unsigned long session_features = 0;
+	unsigned long session_metric_flags = 0;
 	bool have_session = false;
 	bool metric_collect = false;
 	bool subvol_support = false;
@@ -573,6 +573,7 @@ static int metric_features_show(struct seq_file *s, void *p)
 	if (mdsc->metric.session) {
 		have_session = true;
 		session_features = mdsc->metric.session->s_features;
+		session_metric_flags = mdsc->metric.session->s_metric_flags;
 	}
 	mutex_unlock(&mdsc->mutex);
 
@@ -581,8 +582,8 @@ static int metric_features_show(struct seq_file *s, void *p)
 			test_bit(CEPHFS_FEATURE_METRIC_COLLECT,
 				 &session_features);
 		subvol_support =
-			test_bit(CEPHFS_FEATURE_SUBVOLUME_METRICS,
-				 &session_features);
+			test_bit(CLIENT_METRIC_TYPE_SUBVOLUME_METRICS,
+				 &session_metric_flags);
 	}
 
 	metrics_enabled = !disable_send_metrics && have_session && metric_collect;
@@ -597,6 +598,7 @@ static int metric_features_show(struct seq_file *s, void *p)
 	seq_printf(s, "subvolume_metrics_enabled: %s\n",
 		   subvol_enabled ? "yes" : "no");
 	seq_printf(s, "session_feature_bits: 0x%lx\n", session_features);
+	seq_printf(s, "session_metric_flags: 0x%lx\n", session_metric_flags);
 
 	if (!have_session) {
 		seq_puts(s, "(no active MDS session for metrics)\n");
