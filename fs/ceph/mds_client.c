@@ -4534,7 +4534,7 @@ static void handle_session(struct ceph_mds_session *session,
 	struct ceph_mds_session_head *h;
 	struct ceph_mds_cap_auth *cap_auths = NULL;
 	u32 op, cap_auths_num = 0;
-	u64 seq, features = 0;
+	u64 seq, features = 0, metric_flags = 0;
 	int wake = 0;
 	bool blocklisted = false;
 	u32 i;
@@ -4568,11 +4568,18 @@ static void handle_session(struct ceph_mds_session *session,
 
 	if (msg_version >= 5) {
 		u32 flags, len;
+		void *spec_end;
 
-		/* version >= 4 */
+		/* version >= 4, metric_spec */
 		ceph_decode_skip_16(&p, end, bad); /* struct_v, struct_cv */
 		ceph_decode_32_safe(&p, end, len, bad); /* len */
-		ceph_decode_skip_n(&p, end, len, bad); /* metric_spec */
+		ceph_decode_need(&p, end, len, bad);
+		spec_end = p + len;
+		/* metric_flags: a bitset of the metric types the mds accepts */
+		ceph_decode_32_safe(&p, spec_end, len, bad);
+		if (len)
+			ceph_decode_64_safe(&p, spec_end, metric_flags, bad);
+		p = spec_end;
 
 		/* version >= 5, flags   */
 		ceph_decode_32_safe(&p, end, flags, bad);
@@ -4682,6 +4689,12 @@ skip_cap_auths:
 		mdsc->s_cap_auths = cap_auths;
 
 		session->s_features = features;
+		/*
+		 * An MDS that already had the session open may reply without
+		 * a metric spec.  Keep the flags from its earlier message.
+		 */
+		if (metric_flags)
+			session->s_metric_flags = metric_flags;
 		if (test_bit(CEPHFS_FEATURE_METRIC_COLLECT,
 			     &session->s_features))
 			ceph_metric_bind_session(mdsc, session);
@@ -4711,8 +4724,8 @@ skip_cap_auths:
 			pr_info_client(cl, "mds%d reconnect success\n",
 				       session->s_mds);
 
-		if (test_bit(CEPHFS_FEATURE_SUBVOLUME_METRICS,
-			     &session->s_features))
+		if (test_bit(CLIENT_METRIC_TYPE_SUBVOLUME_METRICS,
+			     &session->s_metric_flags))
 			ceph_subvolume_metrics_enable(&mdsc->subvol_metrics, true);
 		else
 			ceph_subvolume_metrics_enable(&mdsc->subvol_metrics, false);
