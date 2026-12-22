@@ -21,25 +21,46 @@
 #include "subvolume_metrics.h"
 #include "super.h"
 
-/* The first 8 bits are reserved for old ceph releases */
-enum ceph_feature_type {
-	CEPHFS_FEATURE_MIMIC = 8,
-	CEPHFS_FEATURE_REPLY_ENCODING,
-	CEPHFS_FEATURE_RECLAIM_CLIENT,
-	CEPHFS_FEATURE_LAZY_CAP_WANTED,
-	CEPHFS_FEATURE_MULTI_RECONNECT,
-	CEPHFS_FEATURE_DELEG_INO,
-	CEPHFS_FEATURE_METRIC_COLLECT,
-	CEPHFS_FEATURE_ALTERNATE_NAME,
-	CEPHFS_FEATURE_NOTIFY_SESSION_STATE,
-	CEPHFS_FEATURE_OP_GETVXATTR,
-	CEPHFS_FEATURE_32BITS_RETRY_FWD,
-	CEPHFS_FEATURE_NEW_SNAPREALM_INFO,
-	CEPHFS_FEATURE_HAS_OWNER_UIDGID,
-	CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK,
-
-	CEPHFS_FEATURE_MAX = CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK,
-};
+/*
+ * CephFS session feature bits.
+ *
+ * The MDS and every client share these numbers.  They are allocated in
+ * Ceph's src/mds/cephfs_features.h: add a new bit there first, then here
+ * with the same name and number.  Each bit is written out, and the list
+ * has every bit Ceph defines, including those this client doesn't
+ * implement, so that a number is never taken twice.  Only the bits in
+ * CEPHFS_FEATURES_CLIENT_SUPPORTED are sent to the MDS.
+ *
+ * The first 5 bits are reserved for old ceph releases.
+ */
+#define CEPHFS_FEATURE_JEWEL			5
+#define CEPHFS_FEATURE_KRAKEN			6
+#define CEPHFS_FEATURE_LUMINOUS			7
+#define CEPHFS_FEATURE_MIMIC			8
+#define CEPHFS_FEATURE_REPLY_ENCODING		9
+#define CEPHFS_FEATURE_RECLAIM_CLIENT		10
+#define CEPHFS_FEATURE_LAZY_CAP_WANTED		11
+#define CEPHFS_FEATURE_MULTI_RECONNECT		12
+#define CEPHFS_FEATURE_NAUTILUS			12
+#define CEPHFS_FEATURE_DELEG_INO		13
+#define CEPHFS_FEATURE_OCTOPUS			13
+#define CEPHFS_FEATURE_METRIC_COLLECT		14
+#define CEPHFS_FEATURE_ALTERNATE_NAME		15
+#define CEPHFS_FEATURE_NOTIFY_SESSION_STATE	16
+#define CEPHFS_FEATURE_OP_GETVXATTR		17
+#define CEPHFS_FEATURE_32BITS_RETRY_FWD		18
+#define CEPHFS_FEATURE_NEW_SNAPREALM_INFO	19
+#define CEPHFS_FEATURE_HAS_OWNER_UIDGID		20
+#define CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK	21
+/*
+ * Linux 7.1 to 7.4 sent bit 22 to mean subvolume metrics, so from a
+ * kernel client it can't tell the MDS that the client applies charmaps.
+ * Don't add it to CEPHFS_FEATURES_CLIENT_SUPPORTED.
+ */
+#define CEPHFS_FEATURE_CHARMAP			22
+#define CEPHFS_FEATURE_BLOCKDIFF		23
+#define CEPHFS_FEATURE_QUARANTINE		24
+#define CEPHFS_FEATURE_MAX			24
 
 #define CEPHFS_FEATURES_CLIENT_SUPPORTED {	\
 	0, 1, 2, 3, 4, 5, 6, 7,			\

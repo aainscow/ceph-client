@@ -28,7 +28,7 @@
 
 /**
  * struct ceph_session_feature_desc - Maps feature bits to names for debugfs
- * @bit: Feature bit number from enum ceph_feature_type (see mds_client.h)
+ * @bit: Feature bit number, a CEPHFS_FEATURE_* value (see mds_client.h)
  * @name: Human-readable feature name for debugfs output
  *
  * Used by metric_features_show() to display negotiated session features.
@@ -52,6 +52,9 @@ static const struct ceph_session_feature_desc ceph_session_feature_table[] = {
 	{ CEPHFS_FEATURE_NEW_SNAPREALM_INFO, "NEW_SNAPREALM_INFO" },
 	{ CEPHFS_FEATURE_HAS_OWNER_UIDGID, "HAS_OWNER_UIDGID" },
 	{ CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK, "MDS_AUTH_CAPS_CHECK" },
+	{ CEPHFS_FEATURE_CHARMAP, "CHARMAP" },
+	{ CEPHFS_FEATURE_BLOCKDIFF, "BLOCKDIFF" },
+	{ CEPHFS_FEATURE_QUARANTINE, "QUARANTINE" },
 };
 
 static int mdsmap_show(struct seq_file *s, void *p)
