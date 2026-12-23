@@ -124,7 +124,7 @@ static bool ceph_mdsc_send_metrics(struct ceph_mds_client *mdsc,
 	mutex_unlock(&mdsc->mutex);
 
 	if (ceph_subvolume_metrics_enabled(&mdsc->subvol_metrics) &&
-	    test_bit(CEPHFS_FEATURE_SUBVOLUME_METRICS, &s->s_features)) {
+	    test_bit(CLIENT_METRIC_TYPE_SUBVOLUME_METRICS, &s->s_metric_flags)) {
 		int ret;
 
 		ret = ceph_subvolume_metrics_snapshot(&mdsc->subvol_metrics,
@@ -355,8 +355,8 @@ static void metric_get_session(struct ceph_mds_client *mdsc)
 		if (check_session_state(s) &&
 		    test_bit(CEPHFS_FEATURE_METRIC_COLLECT, &s->s_features)) {
 			if (ceph_subvolume_metrics_enabled(&mdsc->subvol_metrics) &&
-			    !test_bit(CEPHFS_FEATURE_SUBVOLUME_METRICS,
-				      &s->s_features)) {
+			    !test_bit(CLIENT_METRIC_TYPE_SUBVOLUME_METRICS,
+				      &s->s_metric_flags)) {
 				ceph_put_mds_session(s);
 				continue;
 			}

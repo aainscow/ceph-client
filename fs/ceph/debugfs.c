@@ -52,7 +52,6 @@ static const struct ceph_session_feature_desc ceph_session_feature_table[] = {
 	{ CEPHFS_FEATURE_NEW_SNAPREALM_INFO, "NEW_SNAPREALM_INFO" },
 	{ CEPHFS_FEATURE_HAS_OWNER_UIDGID, "HAS_OWNER_UIDGID" },
 	{ CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK, "MDS_AUTH_CAPS_CHECK" },
-	{ CEPHFS_FEATURE_SUBVOLUME_METRICS, "SUBVOLUME_METRICS" },
 };
 
 static int mdsmap_show(struct seq_file *s, void *p)
@@ -573,15 +572,15 @@ static int metric_features_show(struct seq_file *s, void *p)
 	if (mdsc->metric.session) {
 		have_session = true;
 		session_features = mdsc->metric.session->s_features;
+		subvol_support =
+			test_bit(CLIENT_METRIC_TYPE_SUBVOLUME_METRICS,
+				 &mdsc->metric.session->s_metric_flags);
 	}
 	mutex_unlock(&mdsc->mutex);
 
 	if (have_session) {
 		metric_collect =
 			test_bit(CEPHFS_FEATURE_METRIC_COLLECT,
-				 &session_features);
-		subvol_support =
-			test_bit(CEPHFS_FEATURE_SUBVOLUME_METRICS,
 				 &session_features);
 	}
 
