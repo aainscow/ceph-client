@@ -38,6 +38,17 @@ config CEPH_FSCACHE
 	  Choose Y here to enable persistent, read-only local
 	  caching support for Ceph clients using FS-Cache
 
+config CEPH_FS_KUNIT_TEST
+	tristate "KUnit tests for CephFS" if !KUNIT_ALL_TESTS
+	depends on CEPH_FS && KUNIT && UNICODE
+	default KUNIT_ALL_TESTS
+	help
+	  This builds unit tests for the CephFS client. They test how it
+	  maps the names in directories with a charmap, which has to give
+	  the same result as in the userspace client.
+
+	  If unsure, say N.
+
 endif
 
 config CEPH_FS_POSIX_ACL

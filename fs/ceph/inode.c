@@ -656,6 +656,7 @@ struct inode *ceph_alloc_inode(struct super_block *sb)
 	ci->i_subvolume_id = CEPH_SUBVOLUME_ID_NONE;
 
 	memset(&ci->i_dir_layout, 0, sizeof(ci->i_dir_layout));
+	ci->i_charmap = CEPH_CHARMAP_NONE;
 	memset(&ci->i_cached_layout, 0, sizeof(ci->i_cached_layout));
 	RCU_INIT_POINTER(ci->i_layout.pool_ns, NULL);
 
@@ -1304,6 +1305,10 @@ int ceph_fill_inode(struct inode *inode, struct folio *locked_folio,
 			ceph_decode_timespec64(&ci->i_rctime, &info->rctime);
 		}
 	}
+
+	/* a charmap is not tracked by capability either */
+	if (S_ISDIR(inode->i_mode))
+		__ceph_charmap_update(inode, iinfo->charmap);
 
 	/* xattrs */
 	/* note that if i_xattrs.len <= 4, i_xattrs.data will still be NULL. */

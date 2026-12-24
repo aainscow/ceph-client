@@ -153,6 +153,7 @@ static int parse_reply_info_in(void **p, void *end,
 	u32 struct_len = 0;
 
 	info->subvolume_id = CEPH_SUBVOLUME_ID_NONE;
+	info->charmap = CEPH_CHARMAP_NONE;
 
 	if (features == (u64)-1) {
 		ceph_decode_8_safe(p, end, struct_v, bad);
@@ -283,19 +284,14 @@ static int parse_reply_info_in(void **p, void *end,
 		 * InodeStat encoding versions:
 		 *   v1-v7: various fields added over time
 		 *   v8: added optmetadata (versioned sub-structure containing
-		 *       optional inode metadata like charmap for case-insensitive
-		 *       filesystems). The kernel client doesn't support
-		 *       case-insensitive lookups, so we skip this field.
+		 *       optional inode metadata like the charmap of a
+		 *       case-insensitive directory)
 		 *   v9: added subvolume_id (parsed below)
 		 */
 		if (struct_v >= 8) {
-			u32 v8_struct_len;
-
-			/* skip optmetadata versioned sub-structure */
-			ceph_decode_skip_8(p, end, bad);  /* struct_v */
-			ceph_decode_skip_8(p, end, bad);  /* struct_compat */
-			ceph_decode_32_safe(p, end, v8_struct_len, bad);
-			ceph_decode_skip_n(p, end, v8_struct_len, bad);
+			err = ceph_parse_optmetadata(p, end, &info->charmap);
+			if (err < 0)
+				goto out_bad;
 		}
 
 		/* struct_v 9 added subvolume_id */

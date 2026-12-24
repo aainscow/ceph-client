@@ -167,6 +167,7 @@ struct ceph_mds_reply_info_in {
 	u64 rsnaps;
 	u64 change_attr;
 	u64 subvolume_id;
+	u8 charmap;		/* enum ceph_charmap */
 };
 
 struct ceph_mds_reply_dir_entry {

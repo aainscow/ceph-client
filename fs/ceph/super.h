@@ -23,6 +23,7 @@
 #include <linux/hashtable.h>
 
 #include <linux/ceph/libceph.h>
+#include "charmap.h"
 #include "crypto.h"
 
 /* large granularity for statfs utilization stats to facilitate
@@ -171,6 +172,8 @@ struct ceph_fs_client {
 
 	struct workqueue_struct *inode_wq;
 	struct workqueue_struct *cap_wq;
+
+	struct unicode_map *um;		/* for charmaps, may be NULL */
 
 	DECLARE_HASHTABLE(async_unlink_conflict, CEPH_ASYNC_CREATE_CONFLICT_BITS);
 	spinlock_t async_unlink_conflict_lock;
@@ -418,6 +421,7 @@ struct ceph_inode_info {
 	atomic64_t i_complete_seq[2];
 
 	struct ceph_dir_layout i_dir_layout;
+	u8 i_charmap;		/* for dirs, enum ceph_charmap */
 	struct ceph_file_layout i_layout;
 	struct ceph_file_layout i_cached_layout;	// for async creates
 	char *i_symlink;
@@ -836,6 +840,14 @@ static inline void __ceph_dir_clear_complete(struct ceph_inode_info *ci)
 static inline void __ceph_dir_clear_ordered(struct ceph_inode_info *ci)
 {
 	atomic64_inc(&ci->i_ordered_count);
+}
+
+/* Do the names in this directory differ from their wire names? */
+static inline bool __ceph_charmap_mapped(const struct ceph_inode_info *ci)
+{
+	u8 charmap = READ_ONCE(ci->i_charmap);
+
+	return charmap == CEPH_CHARMAP_NFD || charmap == CEPH_CHARMAP_NFD_FOLD;
 }
 
 static inline bool __ceph_dir_is_complete(struct ceph_inode_info *ci)
