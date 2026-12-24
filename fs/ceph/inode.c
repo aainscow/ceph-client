@@ -1776,6 +1776,10 @@ int ceph_fill_trace(struct super_block *sb, struct ceph_mds_request *req)
 						    .name_len	= rinfo->dname_len,
 						    .ctext_len	= rinfo->altname_len };
 
+			ceph_charmap_show_name(parent_dir, &fname.name,
+					       &fname.name_len, rinfo->altname,
+					       rinfo->altname_len);
+
 			if (unlikely(!rinfo->head->is_target)) {
 				err = -EIO;
 				goto done;
@@ -2231,6 +2235,11 @@ int ceph_readdir_prepopulate(struct ceph_mds_request *req,
 			rde->offset = ceph_make_fpos(hash, fpos_offset++, true);
 		} else {
 			rde->offset = ceph_make_fpos(frag, fpos_offset++, false);
+		}
+
+		if (!ceph_charmap_entry_ok(inode, rde)) {
+			skipped++;
+			continue;
 		}
 
 retry_lookup:

@@ -589,8 +589,12 @@ static int ceph_get_name(struct dentry *parent, char *name,
 
 	rinfo = &req->r_reply_info;
 	if (!IS_ENCRYPTED(dir)) {
-		err = ceph_export_copy_name(name, rinfo->dname,
-					    rinfo->dname_len);
+		char *dname = rinfo->dname;
+		u32 dname_len = rinfo->dname_len;
+
+		ceph_charmap_show_name(dir, &dname, &dname_len, rinfo->altname,
+				       rinfo->altname_len);
+		err = ceph_export_copy_name(name, dname, dname_len);
 	} else {
 		struct fscrypt_str oname = FSTR_INIT(NULL, 0);
 		struct ceph_fname fname = { .dir	= dir,

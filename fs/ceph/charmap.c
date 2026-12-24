@@ -12,6 +12,7 @@
 #include <kunit/visibility.h>
 
 #include "super.h"
+#include "mds_client.h"
 
 /* The kinds of optional metadata an MDS can send with an inode. */
 #define CEPH_OPTMETADATA_CHARMAP	1
@@ -266,4 +267,54 @@ int ceph_charmap_check_name(struct inode *dir, const char *name, int len)
 	memcpy(buf, name, len);
 	ret = ceph_charmap_name(dir, buf, len);
 	return ret < 0 ? ret : 0;
+}
+
+/*
+ * Turn a name that the MDS sent into the one to show to the user.  For an
+ * encrypted directory, ceph_fname_to_usr() does that.
+ */
+void ceph_charmap_show_name(struct inode *dir, char **name, u32 *len,
+			    char *altname, u32 altname_len)
+{
+	if (READ_ONCE(ceph_inode(dir)->i_charmap) != CEPH_CHARMAP_NFD_FOLD ||
+	    IS_ENCRYPTED(dir) ||
+	    !__ceph_charmap_altname_ok(altname, altname_len))
+		return;
+
+	*name = altname;
+	*len = altname_len;
+}
+
+/*
+ * Would a lookup of the name in this readdir entry find it?  It doesn't if
+ * the name was added by a client that ignored the charmap.
+ */
+bool ceph_charmap_entry_ok(struct inode *dir,
+			   const struct ceph_mds_reply_dir_entry *rde)
+{
+	const char *want = rde->wire_name;
+	char name[NAME_MAX];
+	int want_len = rde->wire_name_len;
+	int len;
+
+	if (!ceph_charmap_mapped(dir))
+		return true;
+
+	if (IS_ENCRYPTED(dir)) {
+		/*
+		 * Encrypting each name again just to check it costs too
+		 * much.  Without an alternate name, this is the wire name.
+		 */
+		if (want)
+			return true;
+		want = rde->name;
+		want_len = rde->name_len;
+	}
+
+	len = rde->name_len;
+	if (!want || len > NAME_MAX)
+		return false;
+	memcpy(name, rde->name, len);
+	len = ceph_charmap_name(dir, name, len);
+	return len == want_len && !memcmp(name, want, len);
 }

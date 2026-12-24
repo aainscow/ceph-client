@@ -545,6 +545,17 @@ static int parse_reply_info_readdir(void **p, void *end,
 		if (err)
 			goto out_bad;
 
+		rde->wire_name = NULL;
+		rde->wire_name_len = 0;
+		if (ceph_charmap_mapped(inode) &&
+		    (altname_len || !IS_ENCRYPTED(inode))) {
+			rde->wire_name = _name;
+			rde->wire_name_len = _name_len;
+			ceph_charmap_show_name(inode, (char **)&_name,
+					       &_name_len, altname,
+					       altname_len);
+		}
+
 		/*
 		 * Try to dencrypt the dentry names and update them
 		 * in the ceph_mds_reply_dir_entry struct.

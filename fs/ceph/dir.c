@@ -111,8 +111,8 @@ static int fpos_cmp(loff_t l, loff_t r)
  */
 static int note_last_dentry(struct ceph_fs_client *fsc,
 			    struct ceph_dir_file_info *dfi,
-			    const char *name,
-		            int len, unsigned next_offset)
+			    const char *name, int len, bool wire,
+			    unsigned next_offset)
 {
 	char *buf = kmalloc(len+1, GFP_KERNEL);
 	if (!buf)
@@ -121,6 +121,7 @@ static int note_last_dentry(struct ceph_fs_client *fsc,
 	dfi->last_name = buf;
 	memcpy(dfi->last_name, name, len);
 	dfi->last_name[len] = 0;
+	dfi->last_name_wire = wire;
 	dfi->next_offset = next_offset;
 	doutc(fsc->client, "'%s'\n", dfi->last_name);
 	return 0;
@@ -290,7 +291,7 @@ out:
 		int ret;
 		di = ceph_dentry(last);
 		ret = note_last_dentry(fsc, dfi, last->d_name.name,
-				       last->d_name.len,
+				       last->d_name.len, false,
 				       fpos_off(di->offset) + 1);
 		if (ret < 0)
 			err = ret;
@@ -436,7 +437,10 @@ more:
 			}
 			memcpy(req->r_path2, dfi->last_name, len);
 
-			err = ceph_encode_encrypted_dname(inode, req->r_path2, len);
+			if (!dfi->last_name_wire)
+				err = ceph_encode_encrypted_dname(inode,
+								  req->r_path2,
+								  len);
 			if (err < 0) {
 				ceph_mdsc_put_request(req);
 				return err;
@@ -515,8 +519,16 @@ more:
 					rinfo->dir_entries + (rinfo->dir_nr-1);
 			unsigned next_offset = req->r_reply_info.dir_end ?
 					2 : (fpos_off(rde->offset) + 1);
-			err = note_last_dentry(fsc, dfi, rde->name,
-					       rde->name_len, next_offset);
+
+			/* with a charmap, continue from the name in the MDS */
+			if (rde->wire_name)
+				err = note_last_dentry(fsc, dfi, rde->wire_name,
+						       rde->wire_name_len, true,
+						       next_offset);
+			else
+				err = note_last_dentry(fsc, dfi, rde->name,
+						       rde->name_len, false,
+						       next_offset);
 			if (err) {
 				ceph_mdsc_put_request(dfi->last_readdir);
 				dfi->last_readdir = NULL;

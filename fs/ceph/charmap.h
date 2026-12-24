@@ -8,6 +8,7 @@
 
 #include <linux/types.h>
 
+struct ceph_mds_reply_dir_entry;
 struct inode;
 
 /*
@@ -42,6 +43,10 @@ bool ceph_charmap_mapped(const struct inode *dir);
 void ceph_charmap_expire_dentries(struct inode *dir);
 int ceph_charmap_may_create(const struct inode *dir);
 int ceph_charmap_name(struct inode *dir, char *name, int len);
+void ceph_charmap_show_name(struct inode *dir, char **name, u32 *len,
+			    char *altname, u32 altname_len);
+bool ceph_charmap_entry_ok(struct inode *dir,
+			   const struct ceph_mds_reply_dir_entry *rde);
 int ceph_charmap_check_name(struct inode *dir, const char *name, int len);
 
 #endif /* _CEPH_CHARMAP_H */

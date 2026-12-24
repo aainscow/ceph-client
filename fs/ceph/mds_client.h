@@ -174,6 +174,9 @@ struct ceph_mds_reply_dir_entry {
 	bool			      is_nokey;
 	char                          *name;
 	u32                           name_len;
+	/* as the MDS sent it, only with a charmap and if not overwritten */
+	char			      *wire_name;
+	u32			      wire_name_len;
 	u32			      raw_hash;
 	struct ceph_mds_reply_lease   *lease;
 	struct ceph_mds_reply_info_in inode;
