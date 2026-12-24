@@ -2891,6 +2891,13 @@ static inline  u64 __get_oldest_tid(struct ceph_mds_client *mdsc)
 	return mdsc->oldest_tid;
 }
 
+/* Does this request add a name whose spelling the MDS has to keep? */
+static bool need_charmap_altname(const struct ceph_mds_request *req)
+{
+	return (req->r_op & CEPH_MDS_OP_WRITE) &&
+		ceph_charmap_mapped(req->r_parent);
+}
+
 #if IS_ENABLED(CONFIG_FS_ENCRYPTION)
 static u8 *get_fscrypt_altname(const struct ceph_mds_request *req, u32 *plen)
 {
@@ -2926,7 +2933,7 @@ static u8 *get_fscrypt_altname(const struct ceph_mds_request *req, u32 *plen)
 	}
 
 	/* No need to append altname if name is short enough */
-	if (len <= CEPH_NOHASH_NAME_MAX) {
+	if (len <= CEPH_NOHASH_NAME_MAX && !need_charmap_altname(req)) {
 		len = 0;
 		goto success;
 	}
@@ -2952,6 +2959,26 @@ static u8 *get_fscrypt_altname(const struct ceph_mds_request *req, u32 *plen)
 }
 #endif
 
+/*
+ * The name that the MDS keeps next to the wire name of a new dentry, if that
+ * alone doesn't tell the name that the user gave.
+ */
+static u8 *get_altname(const struct ceph_mds_request *req, u32 *plen)
+{
+	struct inode *dir = req->r_parent;
+	struct dentry *dentry = req->r_dentry;
+	u8 *altname;
+
+	if (!dir || !dentry || IS_ENCRYPTED(dir) || !need_charmap_altname(req))
+		return get_fscrypt_altname(req, plen);
+
+	altname = kmemdup(dentry->d_name.name, dentry->d_name.len, GFP_NOFS);
+	if (!altname)
+		return ERR_PTR(-ENOMEM);
+	*plen = dentry->d_name.len;
+	return altname;
+}
+
 /**
  * ceph_mdsc_build_path - build a path string to a given dentry
  * @mdsc: mds client
@@ -2972,6 +2999,9 @@ static u8 *get_fscrypt_altname(const struct ceph_mds_request *req, u32 *plen)
  *
  * Encode hidden .snap dirs as a double /, i.e.
  *   foo/.snap/bar -> foo//bar
+ *
+ * The names in directories with a charmap are mapped in both cases, since the
+ * paths in the MDS auth caps are in terms of the mapped names as well.
  */
 char *ceph_mdsc_build_path(struct ceph_mds_client *mdsc, struct dentry *dentry,
 			   struct ceph_path_info *path_info, int for_wire)
@@ -3010,7 +3040,8 @@ retry:
 			spin_unlock(&cur->d_lock);
 			pos++; /* get rid of any prepended '/' */
 			break;
-		} else if (!for_wire || !IS_ENCRYPTED(d_inode(cur->d_parent))) {
+		} else if ((!for_wire || !IS_ENCRYPTED(d_inode(cur->d_parent))) &&
+			   !ceph_charmap_mapped(d_inode(cur->d_parent))) {
 			pos -= cur->d_name.len;
 			if (pos < 0) {
 				spin_unlock(&cur->d_lock);
@@ -3033,6 +3064,14 @@ retry:
 			parent = dget_parent(cur);
 
 			ret = ceph_fscrypt_prepare_readdir(d_inode(parent));
+			if (ret >= 0) {
+				ret = ceph_charmap_name(d_inode(parent), buf,
+							len);
+				if (ret >= 0)
+					len = ret;
+				else if (!for_wire)
+					ret = 0;	/* show it as it is */
+			}
 			if (ret < 0) {
 				dput(parent);
 				dput(cur);
@@ -3040,7 +3079,8 @@ retry:
 				return ERR_PTR(ret);
 			}
 
-			if (fscrypt_has_encryption_key(d_inode(parent))) {
+			if (for_wire && IS_ENCRYPTED(d_inode(parent)) &&
+			    fscrypt_has_encryption_key(d_inode(parent))) {
 				len = ceph_encode_encrypted_dname(d_inode(parent),
 								  buf, len);
 				if (len < 0) {
@@ -3116,7 +3156,7 @@ static int build_dentry_path(struct ceph_mds_client *mdsc, struct dentry *dentry
 	if (!dir)
 		dir = d_inode_rcu(dentry->d_parent);
 	if (dir && parent_locked && !ceph_in_snap(dir) &&
-	    !IS_ENCRYPTED(dir)) {
+	    !IS_ENCRYPTED(dir) && !ceph_charmap_mapped(dir)) {
 		path_info->vino.ino = ceph_ino(dir);
 		path_info->vino.snap = ceph_snap(dir);
 		rcu_read_unlock();
@@ -3328,7 +3368,9 @@ static struct ceph_msg *create_request_message(struct ceph_mds_session *session,
 		goto out_free1;
 	}
 
-	req->r_altname = get_fscrypt_altname(req, &req->r_altname_len);
+	/* there is one already if the request is sent again */
+	kfree(req->r_altname);
+	req->r_altname = get_altname(req, &req->r_altname_len);
 	if (IS_ERR(req->r_altname)) {
 		msg = ERR_CAST(req->r_altname);
 		req->r_altname = NULL;

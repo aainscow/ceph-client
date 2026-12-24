@@ -816,6 +816,11 @@ int ceph_atomic_open(struct inode *dir, struct dentry *dentry,
 	if (dentry->d_name.len > NAME_MAX)
 		return -ENAMETOOLONG;
 
+	err = ceph_charmap_check_name(dir, dentry->d_name.name,
+				      dentry->d_name.len);
+	if (err)
+		return err;
+
 	err = ceph_wait_on_conflict_unlink(dentry);
 	if (err)
 		return err;

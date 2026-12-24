@@ -1567,6 +1567,26 @@ static inline void update_dentry_lease(struct inode *dir, struct dentry *dentry,
 }
 
 /*
+ * Is this the name that the MDS has for the dentry?
+ *
+ * Called under dentry->d_lock.
+ */
+static bool dentry_name_matches(struct inode *dir, struct dentry *dentry,
+				const char *dname, u32 dname_len)
+{
+	char name[NAME_MAX];
+	int len = dentry->d_name.len;
+
+	if (!ceph_charmap_mapped(dir) || IS_ENCRYPTED(dir))
+		return len == dname_len &&
+			!memcmp(dentry->d_name.name, dname, len);
+
+	memcpy(name, dentry->d_name.name, len);
+	len = ceph_charmap_name(dir, name, len);
+	return len == dname_len && !memcmp(name, dname, len);
+}
+
+/*
  * update dentry lease without having parent inode locked
  */
 static void update_dentry_lease_careful(struct dentry *dentry,
@@ -1582,14 +1602,13 @@ static void update_dentry_lease_careful(struct dentry *dentry,
 	struct ceph_mds_session *old_lease_session = NULL;
 
 	spin_lock(&dentry->d_lock);
-	/* make sure dentry's name matches target */
-	if (dentry->d_name.len != dname_len ||
-	    memcmp(dentry->d_name.name, dname, dname_len))
-		goto out_unlock;
-
 	dir = d_inode(dentry->d_parent);
 	/* make sure parent matches dvino */
 	if (!ceph_ino_compare(dir, pdvino))
+		goto out_unlock;
+
+	/* make sure dentry's name matches target */
+	if (!dentry_name_matches(dir, dentry, dname, dname_len))
 		goto out_unlock;
 
 	/* make sure dentry's inode matches target. NULL ptvino means that

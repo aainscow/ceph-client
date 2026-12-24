@@ -818,6 +818,7 @@ static struct dentry *ceph_lookup(struct inode *dir, struct dentry *dentry,
 	struct ceph_mds_client *mdsc = ceph_sb_to_mdsc(dir->i_sb);
 	struct ceph_client *cl = fsc->client;
 	struct ceph_mds_request *req;
+	u8 charmap;
 	int op;
 	int mask;
 	int err;
@@ -839,6 +840,12 @@ static struct dentry *ceph_lookup(struct inode *dir, struct dentry *dentry,
 		if (!had_key && fscrypt_has_encryption_key(dir))
 			ceph_dir_clear_complete(dir);
 	}
+
+	charmap = READ_ONCE(ceph_inode(dir)->i_charmap);
+	err = ceph_charmap_check_name(dir, dentry->d_name.name,
+				      dentry->d_name.len);
+	if (err)
+		return ERR_PTR(err);
 
 	/* can we conclude ENOENT locally? */
 	if (d_really_is_negative(dentry)) {
@@ -885,6 +892,12 @@ static struct dentry *ceph_lookup(struct inode *dir, struct dentry *dentry,
 	req->r_parent = dir;
 	set_bit(CEPH_MDS_R_PARENT_LOCKED, &req->r_req_flags);
 	err = ceph_mdsc_do_request(mdsc, NULL, req);
+	if (unlikely(READ_ONCE(ceph_inode(dir)->i_charmap) != charmap)) {
+		/* this was not the right wire name, have the VFS retry */
+		d_drop(req->r_dentry);
+		ceph_mdsc_put_request(req);
+		return ERR_PTR(-ESTALE);
+	}
 	if (err == -ENOENT) {
 		struct dentry *res;
 
@@ -2313,6 +2326,21 @@ unsigned ceph_dentry_hash(struct inode *dir, struct dentry *dn)
 		return dn->d_name.hash;
 
 	default:
+		if (ceph_charmap_mapped(dir)) {
+			char name[NAME_MAX];
+			int len;
+
+			spin_lock(&dn->d_lock);
+			len = dn->d_name.len;
+			memcpy(name, dn->d_name.name, len);
+			spin_unlock(&dn->d_lock);
+
+			/* this is only a hint, so ignore an error */
+			len = max(ceph_charmap_name(dir, name, len), 0);
+			return ceph_str_hash(dci->i_dir_layout.dl_dir_hash,
+					     name, len);
+		}
+
 		spin_lock(&dn->d_lock);
 		hash = ceph_str_hash(dci->i_dir_layout.dl_dir_hash,
 				     dn->d_name.name, dn->d_name.len);
