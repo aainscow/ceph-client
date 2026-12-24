@@ -803,7 +803,8 @@ int ceph_atomic_open(struct inode *dir, struct dentry *dentry,
 	struct inode *new_inode = NULL;
 	struct dentry *dn;
 	struct ceph_acl_sec_ctx as_ctx = {};
-	bool try_async = ceph_test_mount_opt(fsc, ASYNC_DIROPS);
+	bool try_async = ceph_test_mount_opt(fsc, ASYNC_DIROPS) &&
+			 !ceph_charmap_mapped(dir);
 	int mask;
 	int err;
 	char *path;

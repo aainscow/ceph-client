@@ -1524,7 +1524,11 @@ static void __update_dentry_lease(struct inode *dir, struct dentry *dentry,
 		di->flags &= ~CEPH_DENTRY_PRIMARY_LINK;
 
 	di->lease_shared_gen = atomic_read(&ceph_inode(dir)->i_shared_gen);
-	if (!(mask & CEPH_LEASE_VALID)) {
+	/*
+	 * With a charmap, the MDS would revoke the lease by a name that can't
+	 * be found in the dcache.  Rely on CEPH_CAP_FILE_SHARED only.
+	 */
+	if (!(mask & CEPH_LEASE_VALID) || ceph_charmap_mapped(dir)) {
 		__ceph_dentry_dir_lease_touch(di);
 		return;
 	}

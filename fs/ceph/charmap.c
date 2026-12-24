@@ -200,6 +200,18 @@ bool ceph_charmap_mapped(const struct inode *dir)
 }
 
 /*
+ * Look up the names in @dir again, after one was removed or renamed.
+ *
+ * A file can have a dentry for each spelling of its name that was used.  The
+ * VFS only updates the one that it was called with.
+ */
+void ceph_charmap_expire_dentries(struct inode *dir)
+{
+	if (ceph_charmap_mapped(dir))
+		atomic_inc(&ceph_inode(dir)->i_shared_gen);
+}
+
+/*
  * An MDS refuses new names in a directory with a charmap to clients that
  * don't have CEPHFS_FEATURE_CHARMAP.  For a charmap that this client can't
  * apply it has to do so by itself.

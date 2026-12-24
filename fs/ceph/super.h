@@ -852,13 +852,19 @@ static inline bool __ceph_charmap_mapped(const struct ceph_inode_info *ci)
 
 static inline bool __ceph_dir_is_complete(struct ceph_inode_info *ci)
 {
-	return atomic64_read(&ci->i_complete_seq[0]) ==
+	/*
+	 * With a charmap, that there is no dentry for a name doesn't mean
+	 * that there is no file: it may be cached under another spelling.
+	 */
+	return !__ceph_charmap_mapped(ci) &&
+		atomic64_read(&ci->i_complete_seq[0]) ==
 		atomic64_read(&ci->i_release_count);
 }
 
 static inline bool __ceph_dir_is_complete_ordered(struct ceph_inode_info *ci)
 {
-	return  atomic64_read(&ci->i_complete_seq[0]) ==
+	return !__ceph_charmap_mapped(ci) &&
+		atomic64_read(&ci->i_complete_seq[0]) ==
 		atomic64_read(&ci->i_release_count) &&
 		atomic64_read(&ci->i_complete_seq[1]) ==
 		atomic64_read(&ci->i_ordered_count);

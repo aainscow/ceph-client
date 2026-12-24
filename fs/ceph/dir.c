@@ -1418,6 +1418,10 @@ retry:
 	req->r_dentry_unless = CEPH_CAP_FILE_EXCL;
 	req->r_inode_drop = ceph_drop_caps_for_unlink(inode);
 
+	/* there may be dentries with other spellings of this name */
+	if (ceph_charmap_mapped(dir))
+		try_async = false;
+
 	if (try_async && op == CEPH_MDS_OP_UNLINK &&
 	    (req->r_dir_caps = get_caps_for_async_unlink(dir, dentry))) {
 		struct ceph_dentry_info *di = ceph_dentry(dentry);
@@ -1483,6 +1487,7 @@ retry:
 			ceph_dir_clear_complete(dir);
 			d_drop(dentry);
 		}
+		ceph_charmap_expire_dentries(dir);
 	}
 
 	ceph_mdsc_put_request(req);
@@ -1558,6 +1563,8 @@ static int ceph_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
 		 */
 		d_move(old_dentry, new_dentry);
 	}
+	ceph_charmap_expire_dentries(old_dir);
+	ceph_charmap_expire_dentries(new_dir);
 	ceph_mdsc_put_request(req);
 	return err;
 }
@@ -2061,6 +2068,13 @@ static int ceph_d_revalidate(struct inode *dir, const struct qstr *name,
 	      !!(dentry->d_flags & DCACHE_NOKEY_NAME));
 
 	mdsc = ceph_sb_to_fs_client(dir->i_sb)->mdsc;
+
+	/*
+	 * With a charmap, a file may have been created since under another
+	 * spelling of this name.
+	 */
+	if (!inode && ceph_charmap_mapped(dir) && !ceph_in_snap(dir))
+		return 0;
 
 	if (ceph_snap(dir) == CEPH_SNAPDIR) {
 		/* a snapshot under .snap may have been removed by others */

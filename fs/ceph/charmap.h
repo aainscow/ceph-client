@@ -39,6 +39,7 @@ bool __ceph_charmap_altname_ok(const char *altname, u32 len);
 void __ceph_charmap_update(struct inode *inode, u8 charmap);
 
 bool ceph_charmap_mapped(const struct inode *dir);
+void ceph_charmap_expire_dentries(struct inode *dir);
 int ceph_charmap_may_create(const struct inode *dir);
 int ceph_charmap_name(struct inode *dir, char *name, int len);
 int ceph_charmap_check_name(struct inode *dir, const char *name, int len);
