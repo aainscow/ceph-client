@@ -119,6 +119,127 @@ int utf8_casefold(const struct unicode_map *um, const struct qstr *str,
 }
 EXPORT_SYMBOL(utf8_casefold);
 
+/* Append @c to @dest, casefolded if @fold is set. */
+static ssize_t utf8_put_char(const struct unicode_map *um, const char *c,
+			     size_t clen, unsigned char *dest, size_t dlen,
+			     bool fold)
+{
+	struct utf8cursor cur;
+	size_t n = 0;
+	int b;
+
+	if (!fold) {
+		if (clen > dlen)
+			return -ENAMETOOLONG;
+		memcpy(dest, c, clen);
+		return clen;
+	}
+
+	if (utf8ncursor(&cur, um, UTF8_NFDICF, c, clen) < 0)
+		return -EINVAL;
+
+	while ((b = utf8byte(&cur))) {
+		if (b < 0)
+			return -EINVAL;
+		if (n == dlen)
+			return -ENAMETOOLONG;
+		dest[n++] = b;
+	}
+	return n;
+}
+
+/**
+ * utf8_nfd - Convert a string to Unicode normalization form D
+ *
+ * @um: unicode map
+ * @str: input string
+ * @dest: output buffer, which is not NUL-terminated
+ * @dlen: size of @dest
+ * @fold: also casefold (C + F) the normalized string
+ *
+ * The other functions here ignore Default_Ignorable_Code_Points and accept
+ * code points that are not assigned.  That is fine for a hash or a compare
+ * that only this kernel sees, but not for a name that has to be the same
+ * string on every host.  So this function gives plain NFD, as the Unicode
+ * standard defines it: ignorable code points are kept, and a string with an
+ * unassigned code point is refused, because a later version of Unicode may
+ * give that code point a decomposition, a combining class or a case.
+ *
+ * With @fold, each code point of the NFD string is casefolded, and the
+ * result is not normalized again.  This is toCasefold(NFD(X)) in the terms
+ * of the Unicode standard.
+ *
+ * Returns the length of the result, -EINVAL if @str is not valid UTF-8 or
+ * has an unassigned code point, -ENAMETOOLONG if @dest is too small.
+ */
+int utf8_nfd(const struct unicode_map *um, const struct qstr *str,
+	     unsigned char *dest, size_t dlen, bool fold)
+{
+	const char *s = (const char *)str->name;
+	size_t left = str->len;
+	size_t nlen = 0;
+
+	while (left) {
+		struct utf8cursor cur;
+		size_t seg = 0;
+		bool ignorable = false;
+		ssize_t ret;
+		int clen = 0, b;
+
+		/*
+		 * Ignorable code points have no decomposition and combining
+		 * class 0, so nothing is reordered across them.  Normalize
+		 * what is in front of the next one, then copy it.
+		 */
+		while (seg < left) {
+			clen = utf8nchar(um, s + seg, left - seg, &ignorable);
+			if (clen < 0)
+				return -EINVAL;
+			if (ignorable)
+				break;
+			seg += clen;
+		}
+
+		if (utf8ncursor(&cur, um, UTF8_NFDI, s, seg) < 0)
+			return -EINVAL;
+
+		while ((b = utf8byte(&cur))) {
+			char c[4];
+			int i, n;
+
+			if (b < 0)
+				return -EINVAL;
+			c[0] = b;
+			n = b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+			for (i = 1; i < n; i++) {
+				b = utf8byte(&cur);
+				if (b <= 0)
+					return -EINVAL;
+				c[i] = b;
+			}
+
+			ret = utf8_put_char(um, c, n, dest + nlen, dlen - nlen,
+					    fold);
+			if (ret < 0)
+				return ret;
+			nlen += ret;
+		}
+		s += seg;
+		left -= seg;
+
+		if (ignorable) {
+			if (clen > dlen - nlen)
+				return -ENAMETOOLONG;
+			memcpy(dest + nlen, s, clen);
+			nlen += clen;
+			s += clen;
+			left -= clen;
+		}
+	}
+	return nlen;
+}
+EXPORT_SYMBOL(utf8_nfd);
+
 int utf8_casefold_hash(const struct unicode_map *um, const void *salt,
 		       struct qstr *str)
 {

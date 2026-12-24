@@ -257,7 +257,93 @@ static void check_supported_versions(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, utf8version_is_supported(um, UNICODE_AGE(-1, -1, -1)));
 }
 
+/*
+ * What ICU 74 returns for these strings: normalize(NFD), and foldCase() of
+ * that.  A NULL result means that the string has to be refused.
+ */
+static const struct {
+	const char *str;
+	const char *nfd;
+	const char *folded;
+} nfd_test_data[] = {
+	{ "", "", "" },
+	{ "MyFile", "MyFile", "myfile" },
+	/* A WITH DIAERESIS */
+	{ "\xc3\x84", "A\xcc\x88", "a\xcc\x88" },
+	/* marks are put in the order of their combining class */
+	{ "A\xcc\x81\xcc\xa7", "A\xcc\xa7\xcc\x81", "a\xcc\xa7\xcc\x81" },
+	/* a SOFT HYPHEN is kept */
+	{ "My\xc2\xad" "File", "My\xc2\xad" "File", "my\xc2\xad" "file" },
+	{ "\xc2\xad", "\xc2\xad", "\xc2\xad" },
+	/* a ZERO WIDTH JOINER between a letter and its marks */
+	{ "A\xe2\x80\x8d\xcc\x81\xcc\xa7",
+	  "A\xe2\x80\x8d\xcc\xa7\xcc\x81",
+	  "a\xe2\x80\x8d\xcc\xa7\xcc\x81" },
+	/* COMBINING GREEK YPOGEGRAMMENI folds to a letter, in place */
+	{ "\xc3\xa9\xcd\x85", "e\xcc\x81\xcd\x85", "e\xcc\x81\xce\xb9" },
+	/* CAPITAL SHARP S, LIGATURE FF: a full casefold */
+	{ "\xe1\xba\x9e", "\xe1\xba\x9e", "ss" },
+	{ "\xef\xac\x80", "\xef\xac\x80", "ff" },
+	/* CAPITAL I WITH DOT ABOVE */
+	{ "\xc4\xb0", "I\xcc\x87", "i\xcc\x87" },
+	/* CAPITAL SIGMA and FINAL SIGMA */
+	{ "\xce\xa3\xcf\x82", "\xce\xa3\xcf\x82", "\xcf\x83\xcf\x83" },
+	/* KELVIN SIGN */
+	{ "\xe2\x84\xaa", "K", "k" },
+	/* HANGUL SYLLABLE HAN */
+	{ "\xed\x95\x9c", "\xe1\x84\x92\xe1\x85\xa1\xe1\x86\xab",
+	  "\xe1\x84\x92\xe1\x85\xa1\xe1\x86\xab" },
+	/* GRINNING FACE, Unicode 6.1 */
+	{ "\xf0\x9f\x98\x80", "\xf0\x9f\x98\x80", "\xf0\x9f\x98\x80" },
+	/* not in Unicode 12.1: MELTING FACE, CAPITAL LETTER CAUDATE CHRIVI */
+	{ "\xf0\x9f\xab\xa0", NULL, NULL },
+	{ "a\xe2\xb0\xaf", NULL, NULL },
+	/* not UTF-8: a stray byte, overlong, a surrogate, a cut character */
+	{ "a\xff", NULL, NULL },
+	{ "\xc0\xaf", NULL, NULL },
+	{ "\xed\xa0\x80", NULL, NULL },
+	{ "a\xc3", NULL, NULL },
+};
+
+static void check_utf8_nfd_one(struct kunit *test, const char *str,
+			       const char *want, bool fold)
+{
+	const struct unicode_map *um = test->priv;
+	const struct qstr q = QSTR_INIT(str, strlen(str));
+	unsigned char buf[32];
+	int len, ret;
+
+	ret = utf8_nfd(um, &q, buf, sizeof(buf), fold);
+	if (!want) {
+		KUNIT_EXPECT_EQ_MSG(test, ret, -EINVAL, "%*pE", q.len, str);
+		return;
+	}
+
+	len = strlen(want);
+	KUNIT_ASSERT_EQ_MSG(test, ret, len, "%*pE", q.len, str);
+	KUNIT_EXPECT_MEMEQ_MSG(test, buf, want, len, "%*pE", q.len, str);
+
+	/* an exact fit, and one byte too few */
+	KUNIT_EXPECT_EQ(test, utf8_nfd(um, &q, buf, len, fold), len);
+	if (len)
+		KUNIT_EXPECT_EQ(test, utf8_nfd(um, &q, buf, len - 1, fold),
+				-ENAMETOOLONG);
+}
+
+static void check_utf8_nfd(struct kunit *test)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nfd_test_data); i++) {
+		check_utf8_nfd_one(test, nfd_test_data[i].str,
+				   nfd_test_data[i].nfd, false);
+		check_utf8_nfd_one(test, nfd_test_data[i].str,
+				   nfd_test_data[i].folded, true);
+	}
+}
+
 static struct kunit_case unicode_normalization_test_cases[] = {
+	KUNIT_CASE(check_utf8_nfd),
 	KUNIT_CASE(check_supported_versions),
 	KUNIT_CASE(check_utf8_comparisons),
 	KUNIT_CASE(check_utf8_nfdicf),

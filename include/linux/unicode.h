@@ -70,6 +70,9 @@ int utf8_strncasecmp_folded(const struct unicode_map *um,
 int utf8_casefold(const struct unicode_map *um, const struct qstr *str,
 		  unsigned char *dest, size_t dlen);
 
+int utf8_nfd(const struct unicode_map *um, const struct qstr *str,
+	     unsigned char *dest, size_t dlen, bool fold);
+
 int utf8_casefold_hash(const struct unicode_map *um, const void *salt,
 		       struct qstr *str);
 

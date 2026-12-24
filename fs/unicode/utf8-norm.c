@@ -408,6 +408,36 @@ ssize_t utf8nlen(const struct unicode_map *um, enum utf8_normalization n,
 }
 
 /*
+ * Look at the first character of a string of length len.
+ *
+ * Returns the number of bytes the character takes, and sets *ignorable if
+ * it is a Default_Ignorable_Code_Point.
+ * Returns -1 if it is not valid UTF-8, or not assigned in um's version.
+ */
+int utf8nchar(const struct unicode_map *um, const char *s, size_t len,
+	      bool *ignorable)
+{
+	unsigned char hangul[UTF8HANGULLEAF];
+	utf8leaf_t *leaf;
+	unsigned int age;
+
+	if (!len || !*s)
+		return -1;
+
+	leaf = utf8nlookup(um, UTF8_NFDI, hangul, s, len);
+	if (!leaf)
+		return -1;
+
+	/* Generation 0 marks the code points that are not assigned. */
+	age = um->tables->utf8agetab[LEAF_GEN(leaf)];
+	if (!age || age > um->ntab[UTF8_NFDI]->maxage)
+		return -1;
+
+	*ignorable = LEAF_CCC(leaf) == DECOMPOSE && !*LEAF_STR(leaf);
+	return utf8clen(s);
+}
+
+/*
  * Set up an utf8cursor for use by utf8byte().
  *
  *   u8c    : pointer to cursor.

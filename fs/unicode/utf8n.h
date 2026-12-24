@@ -24,6 +24,14 @@ int utf8version_is_supported(const struct unicode_map *um, unsigned int version)
 ssize_t utf8nlen(const struct unicode_map *um, enum utf8_normalization n,
 		const char *s, size_t len);
 
+/*
+ * Length in bytes of the first character of a string, and whether it is a
+ * Default_Ignorable_Code_Point.
+ * Returns -1 if it is not valid UTF-8 or not assigned in this version.
+ */
+int utf8nchar(const struct unicode_map *um, const char *s, size_t len,
+	      bool *ignorable);
+
 /* Needed in struct utf8cursor below. */
 #define UTF8HANGULLEAF	(12)
 
