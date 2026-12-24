@@ -805,6 +805,7 @@ int ceph_atomic_open(struct inode *dir, struct dentry *dentry,
 	struct ceph_acl_sec_ctx as_ctx = {};
 	bool try_async = ceph_test_mount_opt(fsc, ASYNC_DIROPS) &&
 			 !ceph_charmap_mapped(dir);
+	int create_err = 0;
 	int mask;
 	int err;
 	char *path;
@@ -829,6 +830,13 @@ int ceph_atomic_open(struct inode *dir, struct dentry *dentry,
 	 * permission check. The caller will do the truncation afterward.
 	 */
 	flags &= ~O_TRUNC;
+
+	/* If the file can't be created, it can still be opened. */
+	if (flags & O_CREAT) {
+		create_err = ceph_charmap_may_create(dir);
+		if (create_err)
+			flags &= ~(O_CREAT | O_EXCL);
+	}
 
 	dn = d_find_alias(dir);
 	if (!dn) {
@@ -878,7 +886,7 @@ retry:
 			try_async = false;
 	} else if (!d_in_lookup(dentry)) {
 		/* If it's not being looked up, it's negative */
-		return -ENOENT;
+		return create_err ?: -ENOENT;
 	}
 
 	/* do the open */
@@ -990,7 +998,9 @@ retry:
 	}
 	if (err)
 		goto out_req;
-	if (dn || d_really_is_negative(dentry) || d_is_symlink(dentry)) {
+	if (create_err && !dn && d_really_is_negative(dentry)) {
+		err = create_err;
+	} else if (dn || d_really_is_negative(dentry) || d_is_symlink(dentry)) {
 		/* make vfs retry on splice, ENOENT, or symlink */
 		doutc(cl, "finish_no_open on dn %p\n", dn);
 		err = finish_no_open(file, dn);

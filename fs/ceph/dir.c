@@ -966,6 +966,10 @@ static int ceph_mknod(const struct mnt_idmap *idmap, struct inode *dir,
 	if (ceph_in_snap(dir))
 		return -EROFS;
 
+	err = ceph_charmap_may_create(dir);
+	if (err)
+		return err;
+
 	err = ceph_wait_on_conflict_unlink(dentry);
 	if (err)
 		return err;
@@ -1078,6 +1082,10 @@ static int ceph_symlink(const struct mnt_idmap *idmap, struct inode *dir,
 	if (ceph_in_snap(dir))
 		return -EROFS;
 
+	err = ceph_charmap_may_create(dir);
+	if (err)
+		return err;
+
 	err = ceph_wait_on_conflict_unlink(dentry);
 	if (err)
 		return err;
@@ -1149,6 +1157,10 @@ static struct dentry *ceph_mkdir(const struct mnt_idmap *idmap, struct inode *di
 	struct dentry *ret;
 	int err;
 	int op;
+
+	err = ceph_charmap_may_create(dir);
+	if (err)
+		return ERR_PTR(err);
 
 	err = ceph_wait_on_conflict_unlink(dentry);
 	if (err)
@@ -1247,6 +1259,10 @@ static int ceph_link(struct dentry *old_dentry, struct inode *dir,
 
 	if (ceph_in_snap(dir))
 		return -EROFS;
+
+	err = ceph_charmap_may_create(dir);
+	if (err)
+		return err;
 
 	err = fscrypt_prepare_link(old_dentry, dir, dentry);
 	if (err)
@@ -1545,6 +1561,10 @@ static int ceph_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
 	if ((old_dir != new_dir) &&
 	    (!ceph_quota_is_same_realm(old_dir, new_dir)))
 		return -EXDEV;
+
+	err = ceph_charmap_may_create(new_dir);
+	if (err)
+		return err;
 
 	err = ceph_wait_on_conflict_unlink(new_dentry);
 	if (err)
