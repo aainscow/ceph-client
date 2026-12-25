@@ -5015,7 +5015,8 @@ int ceph_osdc_unwatch(struct ceph_osd_client *osdc,
 
 	ceph_oid_copy(&req->r_base_oid, &lreq->t.base_oid);
 	ceph_oloc_copy(&req->r_base_oloc, &lreq->t.base_oloc);
-	req->r_flags = CEPH_OSD_FLAG_WRITE;
+	/* adds no data, so don't wait for a full pool */
+	req->r_flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY;
 	ktime_get_real_ts64(&req->r_mtime);
 	osd_req_op_watch_init(req, 0, CEPH_OSD_WATCH_OP_UNWATCH,
 			      lreq->linger_id, 0);
