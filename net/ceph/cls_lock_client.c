@@ -122,9 +122,10 @@ int ceph_cls_unlock(struct ceph_osd_client *osdc,
 	ceph_encode_string(&p, end, cookie, cookie_len);
 
 	dout("%s lock_name %s cookie %s\n", __func__, lock_name, cookie);
+	/* adds no data, so don't wait for a full pool */
 	ret = ceph_osdc_call(osdc, oid, oloc, "lock", "unlock",
-			     CEPH_OSD_FLAG_WRITE, unlock_op_page,
-			     unlock_op_buf_size, NULL, NULL);
+			     CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY,
+			     unlock_op_page, unlock_op_buf_size, NULL, NULL);
 
 	dout("%s: status %d\n", __func__, ret);
 	__free_page(unlock_op_page);
