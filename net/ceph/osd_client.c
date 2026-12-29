@@ -4031,7 +4031,6 @@ static int init_ec_split_sub(struct ceph_osd_request *req,
 	osd_req_op_init(sreq, 1, CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2, 0);
 
 	sub->req = sreq;
-	sreq->r_abort_ctx = ceph_abort_ctx_get(req->r_abort_ctx);
 	ceph_oid_copy(&sreq->r_base_oid, &req->r_base_oid);
 	ceph_oloc_copy(&sreq->r_base_oloc, &req->r_base_oloc);
 	sreq->r_flags = CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EC_DIRECT_READ |
