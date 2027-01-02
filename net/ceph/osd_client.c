@@ -5583,12 +5583,6 @@ static void collect_migrated_requests(struct ceph_osd *osd,
 		dout("%s req %p tid %llu resend\n", __func__, req, req->r_tid);
 		if (req->r_tid == tid)
 			req->r_t.ask_pool = 0;	/* the source's answer */
-		else if ((req->r_flags & CEPH_OSD_FLAG_WRITE) &&
-			 !req->r_linger && req->r_attempts > 1 &&
-			 !req->r_t.ask_pool) {
-			req->r_t.ask_pool = pgid->pool;
-			osd->o_osdc->asks_source = true;
-		}
 		cancel_map_check(req);
 		unlink_request(osd, req);
 		insert_request(resend, req);
@@ -5662,9 +5656,6 @@ static void handle_migration_redirect(struct ceph_osd_client *osdc,
 		n = rb_next(n); /* erase_request() */
 
 		erase_request(&resend, req);
-		/* not ahead of an earlier write that asks the source */
-		if (req->r_tid != tid && !req->r_linger)
-			follow_earlier_write(osdc, &req->r_t);
 		if (req->r_flags & CEPH_OSD_FLAG_WRITE) {
 			req->r_qa_moved = true;
 			atomic64_inc(&osdc->qa_mig_resent_writes);
